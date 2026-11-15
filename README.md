@@ -22,31 +22,46 @@ mark when the part works, and keep this file true to what the code does.
 
 - The command runs unchanged: same arguments, working directory, stdin, stdout and stderr, and
   `berth` exits with the command's exit status (128 + signal number if a signal killed it).
-  Signals sent to `berth` reach the command. Everything `berth` itself prints goes to stderr and
-  starts with `berth:`.
+  SIGINT, SIGTERM, SIGHUP and SIGQUIT sent to `berth` reach the command. `berth` stays the
+  parent of the command and creates no session or process group, so a signal to the process
+  group reaches both. Where it has no slot to hold (`BERTH_BYPASS`, a nested call, an invalid
+  configuration) it replaces itself with the command. Everything `berth` itself prints goes to
+  stderr and starts with `berth:`.
 - `berth` works in front of any command, not only Cargo and Node ones.
 - To run a program whose name is a `berth` subcommand (`hook`, `status`), write `berth -- status`.
 
-### Slots *(planned)*
+### Slots
 
-At most `slots` heavy commands run at once machine-wide; the rest wait in arrival order. While it
-waits, a command prints its queue position on stderr.
+At most `slots` heavy commands run at once machine-wide; the rest wait in arrival order. A waiting
+command prints its queue position on stderr when it starts waiting and whenever the position
+changes (`berth: waiting for a slot, position 2 in the queue`). A signal that ends `berth` while
+it waits leaves the queue at once.
 
 A nested call takes no second slot: in `berth pnpm test`, where pnpm runs nx and nx runs
-`berth cargo build`, the inner `berth` inherits the slot of the outer one and runs at once.
+`berth cargo build`, the inner `berth` inherits the slot of the outer one and runs at once. The
+outer `berth` tells its command its slot in `BERTH_SLOT`; the inner one checks that this slot is
+still held by a live `berth` that runs a command, so a stale or copied value grants nothing.
 
 Slots are kernel locks (`flock`) on files in the runtime directory. The kernel releases them when
-the holding process dies, so a killed agent never holds a slot. There is no daemon.
+the holding process dies, so a killed agent never holds a slot. There is no daemon. The lock is on
+a close-on-exec descriptor of `berth` itself, so a daemon that the command leaves behind (the
+sccache server, the Nx daemon) holds no slot. `src/slots.rs` describes the queue.
 
-### Exclusive mode *(planned)*
+`berth status` shows the slots, who holds each (pid, for how long, the command) and the queue in
+order, including exclusive commands that run or wait. It takes no lock and never waits.
+
+### Exclusive mode
 
 A measurement (`--exclusive`) goes to the front of the queue, blocks new heavy commands from
-starting, waits until the running ones have finished, and then runs alone.
+starting, waits until the running ones have finished, and then runs alone. Several measurements
+run one after another in arrival order. A nested `berth --exclusive` runs at once inside the slot
+of the outer command; inside a shared slot it says on stderr that it does not run exclusively.
 
-### Wait limits *(planned)*
+### Wait limits
 
 - A shared-slot wait runs the command anyway after `wait_shared_secs` (default 300), and says so,
-  so that the caller's command timeout is not consumed by waiting alone.
+  so that the caller's command timeout is not consumed by waiting alone. This holds behind a
+  measurement too. Such a command holds no slot, but a measurement waits for it to finish.
 - A measurement never runs unguarded: after `wait_exclusive_secs` it exits with status **75** and
   the message `berth: machine busy, retry later`.
 
@@ -93,14 +108,16 @@ measurements. Cargo's own `target` directory is not touched: a clean build is `c
 
 ### Failure behaviour
 
-`berth` fails open. If it cannot take a lock, reach systemd, start a cache or read its
-configuration, it says so on stderr and runs the command directly. When the user manager cannot
-be reached, refuses the scope or does not answer within 5 seconds, that is one line
-(`berth: running without a systemd scope: <reason>`) before the command runs, once, outside a
+`berth` fails open. If it cannot reach systemd, start a cache or read its configuration, it says
+so on stderr and runs the command directly. If the runtime directory cannot be created or written,
+or a lock cannot be taken, it says so in one line and runs the command without a slot. When the
+user manager cannot be reached, refuses the scope or does not answer within 5 seconds, that is one
+line (`berth: running without a systemd scope: <reason>`) before the command runs, once, outside a
 scope, with its own exit status. A slice limit that is not a size, or that systemd refuses, is
-reported in one line and the command runs in its scope anyway. `BERTH_BYPASS=1` makes it run
-the command directly without queueing, scope or cache environment. The one exception is a
-measurement, which exits with status 75 rather than run unguarded.
+reported in one line and the command runs in its scope anyway. `BERTH_BYPASS=1` makes it run the
+command directly without queueing, scope or cache environment, and without a message. The one
+exception is a measurement, which exits with status 75 rather than run unguarded; only
+`BERTH_BYPASS=1` runs it anyway.
 
 ## Hook *(planned)*
 
@@ -171,12 +188,14 @@ heavy = ["scripts/verify.sh"]
 | --- | --- |
 | `BERTH_BYPASS` | `1`: run the command directly |
 | `BERTH_CONFIG` | path of the configuration file |
+| `BERTH_SLOT` | set by `berth` for the command it runs: its slot, which a nested `berth` inherits while it is held |
 | `BERTH_RUNTIME_DIR` | directory of lock files, queue and sockets; default `$XDG_RUNTIME_DIR/berth` |
 
 ## Exit status
 
-The command's own status; 75 when a measurement gave up waiting; 127 when the command cannot be
-started; 2 for a usage error of `berth` itself.
+The command's own status; 75 when a measurement does not run (it gave up waiting, or the queue or
+the configuration cannot be used); 127 when the command cannot be started; 2 for a usage error of
+`berth` itself.
 
 ## Development
 
