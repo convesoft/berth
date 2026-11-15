@@ -2,6 +2,15 @@
 # Copy it to ~/.config/berth/config.toml, or point BERTH_CONFIG at it.
 # The pattern language is described in README.md, "Command patterns".
 
+# Sized from measurements on this machine on 2026-11-15 (README.md, "Sizing").
+# Four heavy commands at once gave the best throughput; with four `nx-rust` suites at once the
+# heavy work peaked at 7.8 GB and each suite took 1.65 times its time alone.
+slots = 4
+# Ceilings of berth's own parent slice. Inside T3 Code the slice sits under T3 Code's agents
+# slice, whose own ceilings (soft 8.9 GiB, hard 11.2 GiB) apply as well.
+memory_high = "9G"
+memory_max = "11G"
+
 # Commands that are never heavy, whatever project they run in.
 light = [
   # mara, scripts/verify.sh (branch plan-execution-architecture): `check` only compares the
@@ -13,9 +22,17 @@ light = [
   "nx run *:local-registry",
 ]
 
+# Four slots times eight jobs is the machine's 32 threads. On mara, 8 jobs and 32 jobs gave the
+# same build time (11.4 s and 11.1 s), with less memory at 8.
+[env]
+CARGO_BUILD_JOBS = "8"
+
 # Projects without a table of their own, including scratch copies under $TMPDIR (project
 # `misc`), where the timing spikes of nx-rust may run "on a real workspace".
 [project.default]
+# Soft ceiling per project: two `nx-rust` suites at once peaked at 6.4 GB and run unthrottled;
+# a project that runs more is slowed before it takes the memory of the others.
+memory_high = "7G"
 exclusive = [
   "hyperfine",
   "cargo bench",

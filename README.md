@@ -486,6 +486,44 @@ The command's own status; 75 when a measurement does not run (it gave up waiting
 the configuration cannot be used); 127 when the command cannot be started; 2 for a usage error of
 `berth` itself. `berth install` and `berth uninstall` exit 1 when they could not do every step.
 
+## Sizing
+
+Measured on 2026-11-15 on the machine `berth` was built for (32 threads, 14 GiB RAM), with the
+other agents paused, in disposable clones. `mara` is its rewrite branch (57 packages); the
+`nx-rust` suite is `pnpm nx run-many -t build lint test --skip-nx-cache`. `examples/config.toml`
+holds the values chosen from this.
+
+| Workload, alone | Wall time | CPU time | Peak memory |
+| --- | --- | --- | --- |
+| `mara` clippy and workspace tests, cold | 11.7 s | 39 s | 1.7 GB |
+| `mara` release performance test, warm | 6.4 to 7.7 s, always passing | 12 to 16 s | 1.1 GB |
+| `nx-rust` suite | 223 s | 1090 s | 3.7 GB |
+
+Mixed load: two `nx-rust` suites, two loops of `mara` checks and a loop of the performance test.
+
+| | Without `berth` | With `berth`, 4 slots |
+| --- | --- | --- |
+| `nx-rust` suite | 349 s and 352 s | 270 s each |
+| Performance test | 90 to 108 s, 1 of 4 failed | 8 s, passed |
+| Highest load average | 35.8 | 15.5 |
+| T3 Code's soft memory ceiling reached | 9787 times | never |
+| `mara` checks done meanwhile | 21 per loop | 2 and 1 |
+
+The last row is the price of a measurement: it queued after 5 seconds, waited 265 seconds for the
+two running suites and held back every new heavy command meanwhile.
+
+Four `nx-rust` suites started together:
+
+| | Until all four ended | Each suite | Highest load | Ceiling reached |
+| --- | --- | --- | --- | --- |
+| Without `berth`, or 4 slots | 372 s | 366 to 369 s | 40.9 | 9938 times, 860 MB swapped |
+| 3 slots | 537 s | 310 s; the fourth waited 300 s, then ran anyway | 27.1 | never |
+| 2 slots | 534 s | 267 s, in two rounds | 17.8 | never |
+
+Four at once finishes the work soonest, and the heavy work then peaks at 7.8 GB, so `slots = 4`
+stays. `CARGO_BUILD_JOBS` made no difference on `mara` (8 jobs: 11.4 s; 32 jobs: 11.1 s, with
+about 10% more memory and CPU time), so 8 stays: four slots of eight jobs are the 32 threads.
+
 ## Development
 
 `cargo build`, `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt`. See
