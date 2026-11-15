@@ -66,6 +66,13 @@ cap.
 `sccache` as the Rust compiler wrapper, set up so that worktrees of one project hit each other's
 entries, and one Nx cache directory per project.
 
+`berth --no-cache <command>`, or `BERTH_NO_CACHE=1` in the environment, runs the command without
+any build cache: no sccache wrapper, and Nx told to skip its cache. The command is still queued
+and still runs in its project scope. Nothing is read from or written to the caches. A project's
+`no_cache` patterns make the hook add the flag for commands that are known cold-build
+measurements. Cargo's own `target` directory is not touched: a clean build is `cargo clean` plus
+`--no-cache`.
+
 ### Failure behaviour
 
 `berth` fails open. If it cannot take a lock, reach systemd, start a cache or read its
