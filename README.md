@@ -68,11 +68,29 @@ of the outer command; inside a shared slot it says on stderr that it does not ru
 ### cgroups
 
 Each heavy command runs in a transient systemd user scope (the kind `systemd-run --user --scope`
-makes, named `berth-<pid>-<time>.scope`) inside the slice `<slice>-<project>.slice`, a child of
-`<slice>.slice` (default `berth.slice`). `berth` asks the user manager over its private socket
-(`$XDG_RUNTIME_DIR/systemd/private`) to move `berth` itself into the new scope, waits until it is
-there, and then starts the command, which stays a child of `berth` in the caller's process group
-and session. `systemd-run` is not needed.
+makes, named `berth-<pid>-<time>.scope`) inside a slice of its project, which is a child of
+`berth`'s parent slice. `berth` asks the user manager on the user bus, through one `busctl`
+process (part of systemd), to move `berth` itself into the new scope, waits until
+`/proc/self/cgroup` shows it there (at most a second; the move follows the answer by about a
+millisecond), and then starts the command, which stays a child of `berth` in the caller's process
+group and session. `systemd-run` is not needed; without `busctl` the command runs without a scope.
+
+Where the parent slice lies depends on where `berth` starts:
+
+- **Inside T3 Code**, nested under T3 Code's slices. T3 Code runs its agents under
+  `app.slice/app-t3code.slice/app-t3code-agents.slice`: `app-t3code.slice` has a CPU and IO
+  weight of 10 against the 100 of other applications, and `app-t3code-agents.slice` has memory
+  ceilings (`MemoryHigh`, `MemoryMax`) for all agents and everything they start. These keep the
+  desktop responsive; a command moved out of them would compete with the whole desktop at weight
+  100 and have no memory ceiling. So when the cgroup `berth` starts in lies inside a slice listed
+  in `nest_under` (default `["app-t3code-agents.slice"]`), the parent slice is a child of it,
+  `<that slice>-<slice>.slice`: `app-t3code-agents-berth.slice`, with project slices such as
+  `app-t3code-agents-berth-mara.slice`. Of several listed slices that contain `berth`, the
+  innermost wins.
+- **Elsewhere** (a terminal, a service), or with `nest_under = []`: `<slice>.slice` (default
+  `berth.slice`) at the top of the user manager, with project slices such as `berth-mara.slice`.
+
+`berth` sets properties only on its own slices, never on a slice it nests under.
 
 The project is the git repository the command runs in; a worktree maps to its main repository.
 A `[project.<name>]` table whose `paths` list the main repository names the project; otherwise it
@@ -83,12 +101,13 @@ is the main repository's directory name (a bare `x.git` gives `x`); outside a re
 
 Each project slice has a CPU weight (`cpu_weight` of its table, else of `[project.default]`,
 else 100) and a soft memory ceiling (`memory_high`, found the same way; none if unset). The parent
-slice has the ceilings `memory_high` and `memory_max` for all heavy work together. Weights matter
-only under contention: a project that is alone gets every core. There is no per-command CPU cap.
-`berth` sets these values at run time, as `systemctl set-property --runtime` does (they last
-until the user manager restarts), and only when the slices' cgroup files show other values: a
-changed configuration takes effect on the next command, and a removed value returns to systemd's
-default.
+slice has the ceilings `memory_high` and `memory_max` for all heavy work together, in both
+placements; nested, T3 Code's ceilings apply as well. Weights matter only under contention: a
+project that is alone gets every core. There is no per-command CPU cap. `berth` sets these values
+at run time, as `systemctl set-property --runtime` does (they last until the user manager
+restarts), and only when the slices' cgroup files show other values, so the usual command starts
+one `busctl` and no more: a changed configuration takes effect on the next command, and a removed
+value returns to systemd's default.
 
 A command that leaves processes behind (a daemon it started) leaves them in its scope, which stays
 until they exit. Like the command, they are no longer in the agent's own scope.
@@ -159,6 +178,8 @@ slots = 4                   # heavy commands at once, machine-wide
 wait_shared_secs = 300
 wait_exclusive_secs = 300
 slice = "berth"             # parent slice; project slices are berth-<project>.slice
+nest_under = ["app-t3code-agents.slice"]   # inside one of these, the parent slice is nested
+                            # there (app-t3code-agents-berth.slice); [] = always top-level
 memory_high = ""            # ceilings of the parent slice, systemd syntax such as "10G"
 memory_max = ""
 heavy = []                  # further command patterns the hook treats as heavy

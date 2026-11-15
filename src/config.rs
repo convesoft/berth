@@ -18,6 +18,10 @@ pub struct Config {
     /// Soft and hard memory ceilings of the parent slice (systemd syntax, e.g. "10G"); empty = none.
     pub memory_high: String,
     pub memory_max: String,
+    /// Slices of other managers (T3 Code's agents) whose limits heavy work must stay under: when
+    /// berth starts inside one of them, its parent slice is `<that slice>-<slice>.slice`, a
+    /// child of it, instead of the top-level `<slice>.slice`. Empty = always top-level.
+    pub nest_under: Vec<String>,
     /// Environment added to every command berth runs.
     pub env: BTreeMap<String, String>,
     pub cache: Cache,
@@ -62,6 +66,7 @@ impl Default for Config {
             slice: "berth".into(),
             memory_high: String::new(),
             memory_max: String::new(),
+            nest_under: vec!["app-t3code-agents.slice".into()],
             env: BTreeMap::from([("CARGO_BUILD_JOBS".to_string(), "8".to_string())]),
             cache: Cache::default(),
             heavy: Vec::new(),

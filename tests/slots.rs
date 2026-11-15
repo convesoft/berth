@@ -46,7 +46,7 @@ impl Env {
     }
 
     fn configure(&self, config: &str) {
-        let text = format!("slice = \"{}\"\n{config}", self.slice);
+        let text = format!("slice = \"{}\"\nnest_under = []\n{config}", self.slice);
         fs::write(self.dir.join("config.toml"), text).unwrap();
     }
 
