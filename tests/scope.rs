@@ -13,6 +13,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 /// Top-level placement, whatever slice the test process runs in.
 const TOP_LEVEL: &str = "nest_under = []\n";
+/// The scopes are the subject here; an sccache server that a command without a scope started
+/// would outlive the test (`tests/cache.rs` covers the caches).
+const NO_CACHE: &str = "\n[cache]\nsccache = false\n";
 
 struct Sandbox {
     dir: PathBuf,
@@ -40,7 +43,7 @@ impl Sandbox {
     }
 
     fn config(&self, toml: &str) {
-        let text = format!("slice = \"{}\"\n{toml}", self.slice);
+        let text = format!("slice = \"{}\"\n{toml}{NO_CACHE}", self.slice);
         fs::write(self.dir.join("config.toml"), text).unwrap();
     }
 
@@ -617,7 +620,10 @@ fn refused_scope_runs_the_command_once() {
     // A space is not allowed in a unit name.
     fs::write(
         s.dir.join("config.toml"),
-        format!("slice = \"bad name{}\"\n{TOP_LEVEL}", std::process::id()),
+        format!(
+            "slice = \"bad name{}\"\n{TOP_LEVEL}{NO_CACHE}",
+            std::process::id()
+        ),
     )
     .unwrap();
     let count = s.dir.join("count");

@@ -1,5 +1,7 @@
-//! `berth [-x] [--] <command>`: wait for a slot, run the command unchanged, return its status.
+//! `berth [-x] [--no-cache] [--] <command>`: wait for a slot, run the command unchanged, return
+//! its status.
 
+use crate::cache::{self, EnvChange};
 use crate::slots::{self, Outcome};
 use crate::{config, launch, project};
 use std::io::{self, Write};
@@ -13,10 +15,12 @@ const CANNOT_RUN: u8 = 127;
 
 pub fn main(args: &[String]) -> ExitCode {
     let mut exclusive = false;
+    let mut no_cache = false;
     let mut rest = args;
     while let Some(first) = rest.first() {
         match first.as_str() {
             "-x" | "--exclusive" => exclusive = true,
+            "--no-cache" => no_cache = true,
             "--" => {
                 rest = &rest[1..];
                 break;
@@ -30,8 +34,16 @@ pub fn main(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     }
     let argv = rest;
+    let no_cache = cache::no_cache_requested(no_cache);
+    // Without a slot of its own berth adds no caches (a nested call inherits those of the outer
+    // one), but it still takes them away when asked to.
+    let direct_env = if no_cache {
+        cache::without_caches()
+    } else {
+        Vec::new()
+    };
     if std::env::var_os("BERTH_BYPASS").is_some_and(|v| v == "1") {
-        return exec_directly(argv);
+        return exec_directly(argv, &direct_env);
     }
     if let Some(holder) = slots::holder() {
         if exclusive && !holder.exclusive {
@@ -40,7 +52,7 @@ pub fn main(args: &[String]) -> ExitCode {
                 holder.pid
             ));
         }
-        return exec_directly(argv);
+        return exec_directly(argv, &direct_env);
     }
     let cfg = match config::load() {
         Ok(cfg) if cfg.slots == 0 => Err("slots must be at least 1".to_string()),
@@ -58,7 +70,7 @@ pub fn main(args: &[String]) -> ExitCode {
             note(&format!(
                 "invalid configuration: {e}; running the command directly"
             ));
-            return exec_directly(argv);
+            return exec_directly(argv, &direct_env);
         }
     };
 
@@ -86,6 +98,15 @@ pub fn main(args: &[String]) -> ExitCode {
     let cwd = std::env::current_dir().unwrap_or_default();
     let project = project::of_dir(&cfg, &cwd);
     let mut command = launch::command(&cfg, &project, argv);
+    // After `launch::command`, which moved berth into the command's scope: a cache server
+    // started here lives in the project's slice. Without a slot berth has reported a problem
+    // with the runtime directory already, where the cache's socket lives too.
+    let cache_env = if no_cache {
+        cache::without_caches()
+    } else {
+        cache::with_caches(&cfg, &project, ticket.is_some())
+    };
+    apply(&mut command, &cache_env);
     match &ticket {
         Some(ticket) => command.env(slots::SLOT_ENV, ticket.name()),
         None => command.env_remove(slots::SLOT_ENV),
@@ -110,20 +131,34 @@ pub fn main(args: &[String]) -> ExitCode {
 
 /// Replaces `berth` by the command, for the cases without a slot to hold: nothing of `berth`
 /// stays between the caller and the command.
-fn exec_directly(argv: &[String]) -> ExitCode {
-    let e = Command::new(&argv[0]).args(&argv[1..]).exec();
+fn exec_directly(argv: &[String], env: &[EnvChange]) -> ExitCode {
+    let mut command = Command::new(&argv[0]);
+    command.args(&argv[1..]);
+    apply(&mut command, env);
+    let e = command.exec();
     note(&format!("cannot run {}: {e}", argv[0]));
     ExitCode::from(CANNOT_RUN)
+}
+
+fn apply(command: &mut Command, env: &[EnvChange]) {
+    for (name, value) in env {
+        match value {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
 }
 
 /// A command line with an argument that is not UTF-8. The queue, the scope and the hook work on
 /// strings, so such a command runs directly, as if bypassed; a measurement does not run.
 pub fn without_utf8(args: &[std::ffi::OsString]) -> ExitCode {
     let mut exclusive = false;
+    let mut no_cache = false;
     let mut rest = args;
     while let Some(first) = rest.first() {
         match first.to_str() {
             Some("-x" | "--exclusive") => exclusive = true,
+            Some("--no-cache") => no_cache = true,
             Some("--") => {
                 rest = &rest[1..];
                 break;
@@ -141,7 +176,12 @@ pub fn without_utf8(args: &[std::ffi::OsString]) -> ExitCode {
         return ExitCode::from(BUSY);
     }
     note("an argument is not valid UTF-8: running the command directly");
-    let e = Command::new(program).args(&rest[1..]).exec();
+    let mut command = Command::new(program);
+    command.args(&rest[1..]);
+    if cache::no_cache_requested(no_cache) {
+        apply(&mut command, &cache::without_caches());
+    }
+    let e = command.exec();
     note(&format!("cannot run {}: {e}", program.to_string_lossy()));
     ExitCode::from(CANNOT_RUN)
 }
