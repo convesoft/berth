@@ -3,35 +3,50 @@
 //!
 //! How the scope is made: `berth` moves *itself* into a new scope and only then spawns the
 //! command, which inherits the cgroup on fork. This is what `systemd-run --user --scope` does
-//! before it execs, done in-process: a `StartTransientUnit` call to the user manager with
-//! `PIDs=[berth's pid]`, then a wait for the start job's result (see `dbus.rs`). Every failure
-//! (no socket, connection refused or not permitted, request refused, job failed, timeout)
-//! happens before the command exists, so `berth` says why in one line and spawns the command
-//! where it is. The command therefore runs exactly once, and a systemd failure can never be
-//! mistaken for the command's exit status. The command is an ordinary child of `berth`: it keeps
-//! the process group, session, controlling terminal, stdio, working directory and environment,
-//! and `run.rs` waits for it and sees its exit status or signal directly.
+//! before it execs: a `StartTransientUnit` call to the user manager with `PIDs=[berth's pid]`,
+//! made here through `busctl` on the user bus (see `busctl.rs`). The call returns before the
+//! move is done (the process shows up in the scope a few milliseconds later), so berth then
+//! waits until `/proc/self/cgroup` names the scope, which is the proof that the move happened.
+//! Every failure (`busctl` missing, the bus unreachable, the request refused, no answer, no move
+//! within a second) happens before the command exists, so `berth` says why in one line and
+//! spawns the command where it is. The command therefore runs exactly once, and a systemd
+//! failure can never be mistaken for the command's exit status. A move that arrives after berth
+//! gave up takes only berth, not the command, which has already started. The command is an
+//! ordinary child of `berth`: it keeps the process group, session, controlling terminal, stdio,
+//! working directory and environment, and `run.rs` waits for it and sees its exit status or
+//! signal directly.
+//!
+//! Placement: T3 Code runs its agents under `app-t3code-agents.slice`, below a CPU weight of 10
+//! and memory ceilings that keep the desktop responsive. A command moved to a top-level slice
+//! would escape them, so when berth starts inside a slice listed in `nest_under` its parent
+//! slice is a child of that slice (`app-t3code-agents-berth.slice`); otherwise it is the
+//! top-level `berth.slice`. berth sets properties only on its own slices, never on the slice it
+//! nests under.
 //!
 //! Slice names: a dash in a slice name is a hierarchy separator, so the project name is escaped
 //! as `systemd-escape` does (`nx-rust` becomes `berth-nx\x2drust.slice`) and every project slice
-//! is a direct child of `<slice>.slice`. The configuration key stays the plain project name.
+//! is a direct child of the parent slice. The configuration key stays the plain project name.
 //!
 //! Limits are applied at run time through `SetUnitProperties` (`systemctl set-property
 //! --runtime`), only for values that differ from what the slices' cgroup files show, so the
-//! usual command costs a few file reads, and a changed configuration takes effect on the next
+//! usual command starts a single `busctl`, and a changed configuration takes effect on the next
 //! command. A value that is not configured is set back to systemd's default (`infinity`, weight
 //! 100), so that removing it from the configuration takes effect too.
 
-mod dbus;
+mod busctl;
 
 use crate::config::Config;
-use dbus::{Bus, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-/// Longest wait for the user manager; past it the command runs without a scope.
+/// Longest wait for an answer of the user manager; past it the command runs without a scope.
 const SYSTEMD_TIMEOUT: Duration = Duration::from_secs(5);
+/// Longest wait for the move into the new scope once the user manager has accepted it.
+const MOVE_TIMEOUT: Duration = Duration::from_secs(1);
+/// The move usually shows up within a millisecond of the answer, and one look at
+/// `/proc/self/cgroup` costs microseconds.
+const MOVE_POLL: Duration = Duration::from_micros(250);
 
 /// The command, to be spawned by the caller. Call it when the command may start: it moves the
 /// calling process into the command's scope, which the command inherits.
@@ -45,35 +60,77 @@ pub fn command(cfg: &Config, project: &str, argv: &[String]) -> Command {
 }
 
 fn enter_scope(cfg: &Config, project: &str, argv: &[String]) -> Result<(), String> {
-    let parent = format!("{}.slice", cfg.slice);
-    let slice = project_slice(&cfg.slice, project);
+    let parent = parent_slice(cfg, &own_cgroup().unwrap_or_default());
+    let slice = project_slice(&parent, project);
     let scope = scope_name();
-    let mut bus = Bus::connect(&private_socket(), SYSTEMD_TIMEOUT)?;
-    let job = bus.start_transient_unit(
-        &scope,
-        &[
-            ("Slice", Value::Str(&slice)),
-            ("Description", Value::Str(&description(argv))),
-            // A scope whose command was killed (by the OOM killer, say) is failed; without
-            // this it would stay listed until reset by hand.
-            ("CollectMode", Value::Str("inactive-or-failed")),
-            ("PIDs", Value::U32s(&[std::process::id()])),
-        ],
+    let description = description(argv);
+    let pid = std::process::id().to_string();
+    #[rustfmt::skip]
+    let properties = [
+        &scope, "fail", "4",
+        "Slice", "s", &slice,
+        "Description", "s", &description,
+        // A scope whose command was killed (by the OOM killer, say) is failed; without this it
+        // would stay listed until reset by hand.
+        "CollectMode", "s", "inactive-or-failed",
+        "PIDs", "au", "1", &pid,
+        "0",
+    ];
+    busctl::call(
+        "StartTransientUnit",
+        "ssa(sv)a(sa(sv))",
+        &properties,
+        SYSTEMD_TIMEOUT,
     )?;
-    let result = bus.wait_for_job(&job)?;
-    if result != "done" {
-        return Err(format!("systemd could not start {scope} (job {result})"));
-    }
-    let problems = apply_limits(&mut bus, cfg, project, &parent, &slice, &scope);
+    let cgroup = wait_for_move(&scope)?;
+    let problems = apply_limits(cfg, project, &parent, &slice, &scope, &cgroup);
     if !problems.is_empty() {
         eprintln!("berth: slice limits not applied: {}", problems.join("; "));
     }
     Ok(())
 }
 
-/// `<slice>-<project>.slice`, the project escaped as by `systemd-escape`.
-fn project_slice(slice: &str, project: &str) -> String {
-    let mut name = format!("{slice}-");
+/// This process's cgroup (v2) path, such as `/user.slice/…/app.slice/x.scope`.
+fn own_cgroup() -> Option<String> {
+    let text = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    text.lines()
+        .find_map(|l| l.strip_prefix("0::"))
+        .map(String::from)
+}
+
+/// The parent slice of all heavy work: `<host>-<slice>.slice` when `cgroup` lies inside a slice
+/// `<host>.slice` listed in `nest_under`, else the top-level `<slice>.slice`. Of several listed
+/// slices the innermost wins, which lies inside the others. Only the part below the user manager
+/// counts: the slices above it belong to the system manager, where the user manager cannot put
+/// units.
+fn parent_slice(cfg: &Config, cgroup: &str) -> String {
+    let components: Vec<&str> = cgroup.split('/').collect();
+    let below_manager = match components
+        .iter()
+        .position(|c| c.starts_with("user@") && c.ends_with(".service"))
+    {
+        Some(i) => &components[i + 1..],
+        None => &components[..],
+    };
+    let listed = |stem: &str| {
+        cfg.nest_under
+            .iter()
+            .any(|name| name.strip_suffix(".slice").unwrap_or(name) == stem)
+    };
+    match below_manager
+        .iter()
+        .rev()
+        .filter_map(|c| c.strip_suffix(".slice"))
+        .find(|stem| listed(stem))
+    {
+        Some(host) => format!("{host}-{}.slice", cfg.slice),
+        None => format!("{}.slice", cfg.slice),
+    }
+}
+
+/// `<parent>-<project>.slice`, the project escaped as by `systemd-escape`.
+fn project_slice(parent: &str, project: &str) -> String {
+    let mut name = format!("{}-", parent.strip_suffix(".slice").unwrap_or(parent));
     for (i, b) in project.bytes().enumerate() {
         if b.is_ascii_alphanumeric() || b == b':' || b == b'_' || (b == b'.' && i > 0) {
             name.push(b as char);
@@ -106,21 +163,33 @@ fn description(argv: &[String]) -> String {
     text
 }
 
-fn private_socket() -> PathBuf {
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", unsafe { libc::geteuid() })));
-    runtime.join("systemd/private")
+/// Waits until this process is in `scope`; returns its cgroup path.
+fn wait_for_move(scope: &str) -> Result<String, String> {
+    let deadline = Instant::now() + MOVE_TIMEOUT;
+    loop {
+        if let Some(cgroup) = own_cgroup()
+            && cgroup.rsplit('/').next() == Some(scope)
+        {
+            return Ok(cgroup);
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "systemd accepted {scope} but did not move berth there within {} s",
+                MOVE_TIMEOUT.as_secs()
+            ));
+        }
+        std::thread::sleep(MOVE_POLL);
+    }
 }
 
 /// Brings the slices' properties in line with the configuration; returns what went wrong.
 fn apply_limits(
-    bus: &mut Bus,
     cfg: &Config,
     project: &str,
     parent: &str,
     slice: &str,
     scope: &str,
+    cgroup: &str,
 ) -> Vec<String> {
     let own = cfg.project.get(project);
     let default = cfg.project.get("default");
@@ -150,7 +219,7 @@ fn apply_limits(
     let parent_max = limit("memory_max", &cfg.memory_max);
 
     // Unknown directories (cgroup not where expected) make every value count as different.
-    let (slice_dir, parent_dir) = match slice_dirs(parent, slice, scope) {
+    let (slice_dir, parent_dir) = match slice_dirs(cgroup, parent, slice, scope) {
         Some((s, p)) => (Some(s), Some(p)),
         None => (None, None),
     };
@@ -158,16 +227,14 @@ fn apply_limits(
 
     let mut wanted = Vec::new();
     if cgroup_weight(file(&slice_dir, "cpu.weight")) != Some(u64::from(weight)) {
-        wanted.push(("CPUWeight", Value::U64(weight.into())));
+        wanted.push(("CPUWeight", u64::from(weight)));
     }
     if let Some(high) = high
         && !cgroup_limit_is(file(&slice_dir, "memory.high"), high)
     {
-        wanted.push(("MemoryHigh", Value::U64(high.bytes())));
+        wanted.push(("MemoryHigh", high.bytes()));
     }
-    if !wanted.is_empty()
-        && let Err(e) = bus.set_unit_properties(slice, &wanted)
-    {
+    if let Err(e) = set_properties(slice, &wanted) {
         problems.push(e);
     }
 
@@ -175,27 +242,38 @@ fn apply_limits(
     if let Some(high) = parent_high
         && !cgroup_limit_is(file(&parent_dir, "memory.high"), high)
     {
-        wanted.push(("MemoryHigh", Value::U64(high.bytes())));
+        wanted.push(("MemoryHigh", high.bytes()));
     }
     if let Some(max) = parent_max
         && !cgroup_limit_is(file(&parent_dir, "memory.max"), max)
     {
-        wanted.push(("MemoryMax", Value::U64(max.bytes())));
+        wanted.push(("MemoryMax", max.bytes()));
     }
-    if !wanted.is_empty()
-        && let Err(e) = bus.set_unit_properties(parent, &wanted)
-    {
+    if let Err(e) = set_properties(parent, &wanted) {
         problems.push(e);
     }
     problems
 }
 
-/// The cgroup directories of the project slice and the parent slice, read from where this
-/// process now is.
-fn slice_dirs(parent: &str, slice: &str, scope: &str) -> Option<(PathBuf, PathBuf)> {
-    let text = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-    let path = text.lines().find_map(|l| l.strip_prefix("0::"))?;
-    let scope_dir = Path::new("/sys/fs/cgroup").join(path.trim_start_matches('/'));
+/// Sets integer properties of a unit until the user manager restarts; nothing to set starts
+/// nothing.
+fn set_properties(unit: &str, properties: &[(&str, u64)]) -> Result<(), String> {
+    if properties.is_empty() {
+        return Ok(());
+    }
+    let count = properties.len().to_string();
+    let values: Vec<String> = properties.iter().map(|(_, v)| v.to_string()).collect();
+    let mut args = vec![unit, "true", &count];
+    for ((name, _), value) in properties.iter().zip(&values) {
+        args.extend([*name, "t", value]);
+    }
+    busctl::call("SetUnitProperties", "sba(sv)", &args, SYSTEMD_TIMEOUT)
+}
+
+/// The cgroup directories of the project slice and the parent slice, from the cgroup path of
+/// this process in its scope.
+fn slice_dirs(cgroup: &str, parent: &str, slice: &str, scope: &str) -> Option<(PathBuf, PathBuf)> {
+    let scope_dir = Path::new("/sys/fs/cgroup").join(cgroup.trim_start_matches('/'));
     let slice_dir = scope_dir.parent()?;
     let parent_dir = slice_dir.parent()?;
     let named = |dir: &Path, name: &str| dir.file_name().is_some_and(|n| n == name);
@@ -330,6 +408,56 @@ mod tests {
             project_slice("berth", "a b/ü"),
             r"berth-a\x20b\x2f\xc3\xbc.slice"
         );
+    }
+
+    #[test]
+    fn project_slices_nest_with_their_parent() {
+        assert_eq!(
+            project_slice("app-t3code-agents-berth.slice", "nx-rust"),
+            r"app-t3code-agents-berth-nx\x2drust.slice"
+        );
+    }
+
+    #[test]
+    fn parent_slice_nests_under_a_listed_slice() {
+        let cfg = Config::default();
+        let manager = "/user.slice/user-1000.slice/user@1000.service";
+        let agent = format!(
+            "{manager}/app.slice/app-t3code.slice/app-t3code-agents.slice/\
+             app-t3code-agents-3e6a353c30ad.slice/t3code-claude-ccec507b.scope"
+        );
+        assert_eq!(parent_slice(&cfg, &agent), "app-t3code-agents-berth.slice");
+        // A berth inside a berth scope finds the same parent.
+        let inner = format!(
+            "{manager}/app.slice/app-t3code.slice/app-t3code-agents.slice/\
+             app-t3code-agents-berth.slice/app-t3code-agents-berth-x.slice/berth-1-2.scope"
+        );
+        assert_eq!(parent_slice(&cfg, &inner), "app-t3code-agents-berth.slice");
+        let terminal = format!("{manager}/app.slice/app-foot.slice/foot-1.scope");
+        assert_eq!(parent_slice(&cfg, &terminal), "berth.slice");
+        assert_eq!(parent_slice(&cfg, ""), "berth.slice");
+
+        let off = Config {
+            nest_under: Vec::new(),
+            ..Config::default()
+        };
+        assert_eq!(parent_slice(&off, &agent), "berth.slice");
+
+        // The innermost listed slice wins; a name may omit `.slice`.
+        let both = Config {
+            nest_under: vec!["app.slice".into(), "app-t3code".into()],
+            slice: "b".into(),
+            ..Config::default()
+        };
+        assert_eq!(parent_slice(&both, &agent), "app-t3code-b.slice");
+        assert_eq!(parent_slice(&both, &terminal), "app-b.slice");
+
+        // Slices of the system manager, above the user manager, do not count.
+        let system = Config {
+            nest_under: vec!["user.slice".into()],
+            ..Config::default()
+        };
+        assert_eq!(parent_slice(&system, &agent), "berth.slice");
     }
 
     #[test]
