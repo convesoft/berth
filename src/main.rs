@@ -17,7 +17,11 @@ usage: berth [-x|--exclusive] [--] <command> [args...]   run a heavy command in 
        berth --help | --version";
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let raw: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let utf8: Option<Vec<String>> = raw.iter().map(|a| a.to_str().map(String::from)).collect();
+    let Some(args) = utf8 else {
+        return run::without_utf8(&raw);
+    };
     match args.first().map(String::as_str) {
         None | Some("-h") | Some("--help") => {
             println!("{USAGE}");

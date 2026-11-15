@@ -116,6 +116,36 @@ fn exec_directly(argv: &[String]) -> ExitCode {
     ExitCode::from(CANNOT_RUN)
 }
 
+/// A command line with an argument that is not UTF-8. The queue, the scope and the hook work on
+/// strings, so such a command runs directly, as if bypassed; a measurement does not run.
+pub fn without_utf8(args: &[std::ffi::OsString]) -> ExitCode {
+    let mut exclusive = false;
+    let mut rest = args;
+    while let Some(first) = rest.first() {
+        match first.to_str() {
+            Some("-x" | "--exclusive") => exclusive = true,
+            Some("--") => {
+                rest = &rest[1..];
+                break;
+            }
+            _ => break,
+        }
+        rest = &rest[1..];
+    }
+    let Some(program) = rest.first() else {
+        note("no command given");
+        return ExitCode::from(2);
+    };
+    if exclusive && std::env::var_os("BERTH_BYPASS").is_none_or(|v| v != "1") {
+        note("exclusive: an argument is not valid UTF-8, so the command cannot be queued");
+        return ExitCode::from(BUSY);
+    }
+    note("an argument is not valid UTF-8: running the command directly");
+    let e = Command::new(program).args(&rest[1..]).exec();
+    note(&format!("cannot run {}: {e}", program.to_string_lossy()));
+    ExitCode::from(CANNOT_RUN)
+}
+
 fn exit_code(status: ExitStatus) -> ExitCode {
     match (status.code(), status.signal()) {
         (Some(code), _) => ExitCode::from(code as u8),
