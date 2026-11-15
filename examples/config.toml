@@ -21,6 +21,9 @@ exclusive = [
   "cargo bench",
   "time cargo affected",
 ]
+# Cold-build measurements, which the hook runs as `berth --no-cache` (without build caches).
+# Neither project has one today; a script that times a build from scratch would go here:
+# no_cache = ["scripts/cold-build.sh"]
 
 [project.mara]
 exclusive = [

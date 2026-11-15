@@ -326,3 +326,124 @@ fn measurements_get_exclusive_from_the_configuration() {
         Some(format!("{e} cargo test --release").into())
     );
 }
+
+#[test]
+fn cold_builds_get_no_cache_from_the_configuration() {
+    let dir = Dir::new();
+    // As above, `[project.default]` is the project table of the temporary directory.
+    let hook = Hook::new(&dir).config(
+        "[project.default]\n\
+         exclusive = [\"cargo build --release\"]\n\
+         no_cache = [\"cargo build\", \"status\"]\n",
+    );
+    let e = exe();
+    for harness in ["claude", "codex"] {
+        let command = |c: &str| {
+            hook.bash(harness, harness, &dir.0, c).map(|a| {
+                a["hookSpecificOutput"]["updatedInput"]["command"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+        };
+        for (given, want) in [
+            ("cargo build", Some(format!("{e} --no-cache cargo build"))),
+            (
+                "cargo build --release",
+                Some(format!("{e} --exclusive --no-cache cargo build --release")),
+            ),
+            (
+                "berth cargo build",
+                Some("berth --no-cache cargo build".into()),
+            ),
+            (
+                "berth --no-cache cargo build --release",
+                Some("berth --no-cache --exclusive cargo build --release".into()),
+            ),
+            ("berth -x --no-cache cargo build --release", None),
+            (
+                "BERTH_NO_CACHE=1 cargo build",
+                Some(format!("BERTH_NO_CACHE=1 {e} cargo build")),
+            ),
+            ("status", Some(format!("{e} --no-cache -- status"))),
+            ("berth status", None),
+            ("cargo test", Some(format!("{e} cargo test"))),
+        ] {
+            let got = command(given);
+            assert_eq!(got, want, "{harness}: {given}");
+            if let Some(rewritten) = got {
+                assert_eq!(command(&rewritten), None, "{harness}: again {rewritten}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_agent_learns_about_no_cache() {
+    let dir = Dir::new();
+    let hook = Hook::new(&dir).config("[project.default]\nno_cache = [\"cargo build\"]\n");
+    let context = |command: &str| {
+        output(&hook.bash("claude", "nc", &dir.0, command))["additionalContext"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let first = context("cargo build");
+    assert!(
+        first.starts_with("A hook put `berth --no-cache` in front of this command"),
+        "{first}"
+    );
+    assert!(first.contains("`berth --no-cache <command>`"), "{first}");
+    let later = context("cargo build -p x");
+    assert!(
+        later.starts_with("berth: `--no-cache` added;") && later.lines().count() == 1,
+        "{later}"
+    );
+    let plain = context("cargo test");
+    assert!(!plain.contains("--no-cache"), "{plain}");
+}
+
+/// The rewritten command of a program named like a subcommand runs that program, without
+/// caches, where `berth status` would have shown the slots. `BERTH_BYPASS=1` keeps the run out
+/// of the queue and systemd: what is checked here is how `berth` reads the hook's words.
+#[test]
+fn a_program_named_like_a_subcommand_runs_as_the_program() {
+    let dir = Dir::new();
+    let bin = dir.path("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let status = bin.join("status");
+    std::fs::write(
+        &status,
+        "#!/bin/sh\necho \"program: BERTH_NO_CACHE=$BERTH_NO_CACHE NX_SKIP_NX_CACHE=$NX_SKIP_NX_CACHE\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&status, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let hook = Hook::new(&dir).config("[project.default]\nno_cache = [\"status\"]\n");
+    let answer = hook.bash("codex", "p", &dir.0, "status");
+    let rewritten = output(&answer)["updatedInput"]["command"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(rewritten, format!("{} --no-cache -- status", exe()));
+    let run = |command: &str| {
+        let out = Command::new("sh")
+            .args(["-c", command])
+            .env_remove("BERTH_NO_CACHE")
+            .env_remove("NX_SKIP_NX_CACHE")
+            .env_remove("BERTH_SLOT")
+            .env("BERTH_BYPASS", "1")
+            .env("BERTH_CONFIG", dir.path("config.toml"))
+            .env("BERTH_RUNTIME_DIR", dir.path("runtime"))
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{command}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(
+        run(&rewritten),
+        "program: BERTH_NO_CACHE=1 NX_SKIP_NX_CACHE=true\n"
+    );
+    assert!(!run(&format!("{} status", exe())).contains("program:"));
+}

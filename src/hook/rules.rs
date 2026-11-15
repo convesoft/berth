@@ -4,6 +4,53 @@
 
 use super::pattern::basename;
 use super::shell::Word;
+use std::ops::BitOrAssign;
+
+/// The flags of `berth` that the hook adds (README.md, "Hook").
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Flags {
+    pub exclusive: bool,
+    pub no_cache: bool,
+}
+
+impl Flags {
+    pub fn any(self) -> bool {
+        self.exclusive || self.no_cache
+    }
+
+    /// The flags of `self` that `given` lacks.
+    pub fn without(self, given: Flags) -> Flags {
+        Flags {
+            exclusive: self.exclusive && !given.exclusive,
+            no_cache: self.no_cache && !given.no_cache,
+        }
+    }
+
+    /// The flags as `berth` takes them, each after a space.
+    pub fn text(self) -> &'static str {
+        match (self.exclusive, self.no_cache) {
+            (true, true) => " --exclusive --no-cache",
+            (true, false) => " --exclusive",
+            (false, true) => " --no-cache",
+            (false, false) => "",
+        }
+    }
+}
+
+impl BitOrAssign for Flags {
+    fn bitor_assign(&mut self, other: Flags) {
+        self.exclusive |= other.exclusive;
+        self.no_cache |= other.no_cache;
+    }
+}
+
+/// `berth`'s own subcommands, as `src/main.rs` dispatches them: `berth status` runs the
+/// subcommand, so a program of that name runs as `berth -- status`.
+pub const SUBCOMMANDS: &[&str] = &["hook", "status", "install", "uninstall"];
+
+pub fn is_subcommand(word: &str) -> bool {
+    SUBCOMMANDS.contains(&word)
+}
 
 /// The wrapper chain of one simple command.
 #[derive(Debug, Default)]
@@ -15,6 +62,11 @@ pub struct Chain {
     pub positions: Vec<usize>,
     /// `BERTH_BYPASS=1` is assigned for the command.
     pub bypass: bool,
+    /// `BERTH_NO_CACHE=1` is assigned in front of the command, so a prefix inserted after the
+    /// assignments runs with it, as if given `--no-cache`.
+    pub no_cache: bool,
+    /// `env` assigns `BERTH_NO_CACHE=1` for what it runs, which a `berth` further on sees.
+    env_no_cache: bool,
     /// Nothing runs (no words, or `command -v`).
     pub empty: bool,
     pub berth: Option<Berth>,
@@ -29,8 +81,11 @@ pub struct Chain {
 /// `berth` is already in the chain.
 #[derive(Debug, Clone, Copy)]
 pub struct Berth {
-    pub word: usize,
-    pub exclusive: bool,
+    /// What it already has: `-x`/`--exclusive`, and `--no-cache` or `BERTH_NO_CACHE=1` in its
+    /// environment.
+    pub flags: Flags,
+    /// The last of `berth` and its flags, the word after which a missing flag goes.
+    pub last: usize,
     /// First word of what berth runs.
     pub below: usize,
 }
@@ -86,8 +141,10 @@ pub fn chain(words: &[Word], self_path: Option<&str>) -> Chain {
     let mut c = Chain::default();
     let mut i = 0;
     while i < words.len() && words[i].assign {
-        if words[i].text == "BERTH_BYPASS=1" {
-            c.bypass = true;
+        match words[i].text.as_str() {
+            "BERTH_BYPASS=1" => c.bypass = true,
+            "BERTH_NO_CACHE=1" => c.no_cache = true,
+            _ => {}
         }
         i += 1;
     }
@@ -141,24 +198,34 @@ pub fn chain(words: &[Word], self_path: Option<&str>) -> Chain {
         c.positions.push(j);
         let name = basename(word);
         if name == "berth" || Some(word) == self_path {
+            // `berth status` and the like run berth's own subcommands, which are not heavy; a
+            // flag added in front would turn the subcommand into a program of that name.
+            if lit(words, j + 1).is_some_and(is_subcommand) {
+                c.empty = true;
+                return c;
+            }
+            let mut flags = Flags {
+                exclusive: false,
+                no_cache: c.no_cache || c.env_no_cache,
+            };
+            let mut last = j;
             let mut k = j + 1;
-            let mut exclusive = false;
             loop {
                 match lit(words, k) {
-                    Some("-x" | "--exclusive") => {
-                        exclusive = true;
-                        k += 1;
-                    }
+                    Some("-x" | "--exclusive") => flags.exclusive = true,
+                    Some("--no-cache") => flags.no_cache = true,
                     Some("--") => {
                         k += 1;
                         break;
                     }
                     _ => break,
                 }
+                last = k;
+                k += 1;
             }
             c.berth = Some(Berth {
-                word: j,
-                exclusive,
+                flags,
+                last,
                 below: k,
             });
             break;
@@ -301,8 +368,10 @@ fn env(words: &[Word], from: usize, c: &mut Chain) -> Option<usize> {
         if !assignment {
             break;
         }
-        if w.text == "BERTH_BYPASS=1" {
-            c.bypass = true;
+        match w.text.as_str() {
+            "BERTH_BYPASS=1" => c.bypass = true,
+            "BERTH_NO_CACHE=1" => c.env_no_cache = true,
+            _ => {}
         }
         k += 1;
     }
@@ -1184,7 +1253,34 @@ mod tests {
         assert_eq!((runs.runner, runs.start, runs.end), (Runner::Find, 5, 7));
         let c = chain(&words("timeout 5 berth -x -- cargo test"), Some("/x/berth"));
         let b = c.berth.unwrap();
-        assert_eq!((b.word, b.exclusive, b.below), (2, true, 5));
+        assert_eq!((b.last, b.below), (3, 5));
+        assert_eq!(
+            b.flags,
+            Flags {
+                exclusive: true,
+                no_cache: false
+            }
+        );
+        let b = chain(&words("berth --no-cache cargo test"), None)
+            .berth
+            .unwrap();
+        assert_eq!(
+            (b.flags.exclusive, b.flags.no_cache, b.last),
+            (false, true, 1)
+        );
+        let given = |command: &str| chain(&words(command), None).berth.map(|b| b.flags.no_cache);
+        assert_eq!(given("BERTH_NO_CACHE=1 berth cargo test"), Some(true));
+        assert_eq!(given("env BERTH_NO_CACHE=1 berth cargo test"), Some(true));
+        assert_eq!(given("berth env BERTH_NO_CACHE=1 cargo test"), Some(false));
+        assert_eq!(given("BERTH_NO_CACHE=0 berth cargo test"), Some(false));
+        assert!(chain(&words("BERTH_NO_CACHE=1 cargo test"), None).no_cache);
+        assert!(!chain(&words("env BERTH_NO_CACHE=1 cargo test"), None).no_cache);
+        // berth's own subcommands run nothing heavy; `--` makes the word a program.
+        assert!(chain(&words("berth status"), None).empty);
+        assert!(chain(&words("/x/berth hook claude"), Some("/x/berth")).empty);
+        let b = chain(&words("berth -- status"), None).berth.unwrap();
+        assert_eq!((b.last, b.below), (0, 2));
+        assert!(chain(&words("berth -x status"), None).berth.is_some());
         let c = chain(&words("/opt/b/run cargo test"), Some("/opt/b/run"));
         assert!(c.berth.is_some());
         assert!(chain(&words("BERTH_BYPASS=1 cargo test"), None).bypass);
