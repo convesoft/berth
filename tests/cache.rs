@@ -37,7 +37,7 @@ impl Sandbox {
     fn config(&self, toml: &str) {
         let cache = self.dir.join("cache");
         let text = format!(
-            "slice = \"{}\"\nnest_under = []\n{toml}\n[cache]\ndir = \"{}\"\n",
+            "slice = \"{}\"\nnest_under = []\n{toml}\n[cache]\nsccache = true\ndir = \"{}\"\n",
             self.slice,
             cache.display()
         );

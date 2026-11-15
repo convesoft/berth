@@ -119,7 +119,10 @@ until they exit. Like the command, they are no longer in the agent's own scope.
 top-level command gets it: a nested `berth` inherits what the outer one set, and `BERTH_BYPASS=1`
 sets nothing. `--no-cache` takes the caches away in every case.
 
-**Rust.** Where `sccache` is in `PATH` (and `[cache].sccache` is not false), the command gets
+**Rust.** The sccache wrapper is off by default: on `mara` with sccache 0.18 a new worktree built
+only about 3% faster with it, a cold build that fills the cache about 6% slower, and only a rebuild
+in the same worktree after `cargo clean` gained (33% faster). With `[cache].sccache = true`, and
+where `sccache` is in `PATH`, the command gets
 `RUSTC_WRAPPER=<runtime dir>/sccache/<project>/berth-rustc`, a link to `berth` itself, and no
 other variable. The value is the same in every worktree of the project and in every run, and the
 link reads its settings from beside itself, so a command that filters the environment (nx-rust's
@@ -147,7 +150,7 @@ once, when `berth` first sets the wrapper, and differs between runs with and wit
   reads, verbatim. `SCCACHE_BASEDIRS` does not change that (sccache 0.18 applies it to C and C++
   only), so `berth` does not set it. For the same reason a `CARGO_*` variable whose value differs
   between worktrees, such as `CARGO_TARGET_DIR=$PWD/target`, stops all sharing between them.
-- Failing open: without `sccache`, or with `[cache].sccache = false`, nothing is set (and a
+- Failing open: without `sccache`, or with `[cache].sccache` false, nothing is set (and a
   wrapper of `berth`'s inherited from another command is removed). When the server cannot be
   started or reached (Codex's sandbox blocks local sockets), `berth` says so in one line
   (`berth: running without sccache: <reason>`) and runs the command without the wrapper. The
@@ -434,7 +437,7 @@ light = []                  # command patterns that are never heavy; they win ov
 CARGO_BUILD_JOBS = "8"
 
 [cache]
-sccache = true              # sccache as the Rust compiler wrapper, where it is in PATH
+sccache = false             # true: sccache as the Rust compiler wrapper, where it is in PATH
 sccache_size = "100G"       # limit of each project's sccache entries
 dir = ""                    # "" = $XDG_CACHE_HOME/berth, else ~/.cache/berth
 

@@ -37,7 +37,8 @@ pub struct Config {
 #[serde(default, deny_unknown_fields)]
 pub struct Cache {
     /// sccache as the Rust compiler wrapper of the commands berth runs, when `sccache` is in
-    /// `PATH`; false turns it off.
+    /// `PATH`. Off by default: measured on a real project with sccache 0.18, worktrees share too
+    /// little for the cost (README.md, "Caches").
     pub sccache: bool,
     /// Size limit of each project's sccache entries, in sccache's syntax ("100G").
     pub sccache_size: String,
@@ -48,7 +49,7 @@ pub struct Cache {
 impl Default for Cache {
     fn default() -> Self {
         Cache {
-            sccache: true,
+            sccache: false,
             sccache_size: "100G".into(),
             dir: String::new(),
         }
