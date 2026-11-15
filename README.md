@@ -28,7 +28,8 @@ mark when the part works, and keep this file true to what the code does.
   configuration) it replaces itself with the command. Everything `berth` itself prints goes to
   stderr and starts with `berth:`.
 - `berth` works in front of any command, not only Cargo and Node ones.
-- To run a program whose name is a `berth` subcommand (`hook`, `status`), write `berth -- status`.
+- To run a program whose name is a `berth` subcommand (`hook`, `status`, `install`, `uninstall`),
+  write `berth -- status`.
 
 ### Slots
 
@@ -148,6 +149,7 @@ read the hook event as JSON on stdin and answer on stdout.
 {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [
   {"type": "command", "command": "/path/to/berth hook claude", "timeout": 10}]}]}}
 // ~/.codex/hooks.json: the same with "berth hook codex", then trust it (/hooks in the CLI)
+// `berth install` writes both, and Codex's trust entry ("Installing")
 ```
 
 For each simple command of the shell command line (`cd x && cargo test | tail` holds three), the
@@ -278,11 +280,89 @@ disposable configuration directories:
 | What `allow` does | not sent | the rewritten command still goes through Codex's approval and sandbox: with `approvalPolicy: "untrusted"` Codex still asked to approve `berth cargo test`, and under `on-request` with `workspace-write` it still ran inside the sandbox |
 | Context for the agent | `hookSpecificOutput.additionalContext`, shown to the model as a system reminder next to the tool result, also on a refusal | the same, shown to the model as a developer message, also on a refusal |
 | Refuse | `permissionDecision: "deny"` with `permissionDecisionReason`, which the model reads as the tool error | the same; Codex appends `. Command: <original command>` to the reason |
-| Trust | none | a hook runs only when `config.toml` has `[hooks.state."<hooks.json path>:pre_tool_use:<group>:<handler>"] trusted_hash = "<hash>"`; the app-server request `hooks/list` returns each hook's `key` and `currentHash`. An untrusted hook is skipped silently |
+| Trust | none | a hook runs only when `config.toml` has `[hooks.state."<hooks.json path>:pre_tool_use:<group>:<handler>"] trusted_hash = "<hash>"`; the app-server request `hooks/list` returns each hook's `key` and `currentHash`. An untrusted hook is skipped silently. The hash depends on the hook's definition (its event and command, for instance), not on its position or the file's path; the key holds the position |
+| Hook added while running | a running session uses it from its next tool call (the settings file watcher picked it up within seconds) | a running `codex app-server` reads `hooks.json` and the trust entries again for every `hooks/list` and every new thread: threads started or resumed afterwards run the hook; a new turn in a thread that was already open does not |
 
 Inside Codex's `workspace-write` sandbox the user's systemd bus and local TCP are unreachable and
 the runtime directory is read-only (`flock` on an existing file still works), so `berth` fails
 open there. T3 Code runs Codex with full access, where everything works.
+
+## Installing
+
+`berth install` puts berth into the user-level configuration of this machine, and
+`berth uninstall` takes it out again. Both print their plan first, every file they create,
+change or remove with a unified diff for text files, and then apply it; with `--dry-run` they
+stop after the plan. Every step can run again: a second `berth install` changes nothing.
+
+```sh
+berth install --dry-run --config examples/config.toml    # what would change
+berth install --config examples/config.toml
+berth uninstall --dry-run
+```
+
+| Option | Default |
+| --- | --- |
+| `--bin-dir DIR` | `~/.local/bin` |
+| `--config-dir DIR` | `$XDG_CONFIG_HOME`, else `~/.config` |
+| `--claude-dir DIR` | `$CLAUDE_CONFIG_DIR`, else `~/.claude` (where Claude Code reads its settings) |
+| `--codex-home DIR` | `$CODEX_HOME`, else `~/.codex` (where Codex reads its hooks) |
+| `--config FILE` | `install` only: the configuration to create when there is none |
+| `--no-claude`, `--no-codex` | skip a harness |
+
+`berth install`, in this order:
+
+1. **Binary.** Copies the running executable to `<bin dir>/berth` through a temporary file in
+   the same directory and a rename, so that a `berth` that is running a command is not disturbed.
+   An existing `<bin dir>/berth` that is not a berth is left alone, and then no hook is installed.
+2. **Configuration.** Creates `<config dir>/berth/config.toml` from `--config FILE` when there
+   is no configuration file and `FILE` is a valid configuration. An existing file is never
+   overwritten; an invalid one is reported. Without either, the defaults apply.
+3. **Claude Code.** Adds to `settings.json` in the Claude directory the `PreToolUse` group
+   `{"matcher": "Bash", "hooks": [{"type": "command", "command": "<bin dir>/berth hook claude",
+   "timeout": 10}]}`, or, where a handler that runs `berth hook claude` (from any path) is already
+   there, sets its command to the installed path. Only `hooks.PreToolUse` changes: key order and
+   all other content stay, and the file keeps its indentation, so a file in the form Claude Code
+   writes changes in no other byte.
+4. **Codex.** The same with `berth hook codex` in `hooks.json` in the Codex home, then the trust
+   entry in `config.toml` there, `[hooks.state."<key>"]` with `trusted_hash = "<hash>"`. Codex
+   computes key and hash, and `berth install` asks it: it starts `codex app-server` with
+   `CODEX_HOME` set and sends `hooks/list`, for the plan in a scratch Codex home that holds the
+   planned `hooks.json` (which is why `--dry-run` can show the entry), and for the real Codex
+   home once `hooks.json` is written. `config.toml` is a hand-edited file and is changed as text:
+   the `trusted_hash` line of an existing table of that key is replaced (such as a stale entry of
+   a hook that no longer exists), or a new table is appended at the end. The result is parsed and
+   must equal the old file plus that entry, or nothing is written. A last `hooks/list` confirms
+   that Codex reports the hook `trusted`. Without `codex`, or when its app server does not answer,
+   the Codex step is skipped; no hash is guessed.
+5. **Checks.** `<bin dir>/berth --version` runs; `<bin dir>` is on `PATH` (only a warning: the
+   hooks name berth by its path, but `berth status` typed in a shell needs it); each installed
+   hook rewrites a `PreToolUse` event for `cargo build`, with the installed configuration.
+
+Before it changes an existing file, a run writes a backup beside it,
+`<name>.berth-backup-<UTC time>` (`settings.json.berth-backup-20261115T113000Z`), and names it.
+The binary gets no backup. A file that is a symbolic link is changed where it points. Every file
+is written through a temporary file and a rename, and a file that changed between the plan and
+the write is left alone.
+
+`berth uninstall` removes what `install` added: the handlers that run `berth hook claude` or
+`berth hook codex` (with the groups and the `PreToolUse` key that only they filled; other hooks
+and keys stay), the trust tables of the removed positions in Codex's `config.toml`, also a stale
+entry whose hash `install` replaced, and the binary if it is a berth. Codex keys trust by position,
+so the trust tables of the hooks behind a removed one move to their new positions. The
+configuration file, the caches and the backups stay. It needs no `codex` and works on any part
+of an installation. A JSON file in the form the harness writes comes back byte for byte after
+`install` and `uninstall`; one in another form comes back with the same content, in the
+indentation it had. Codex's `config.toml` comes back byte for byte when `install` appended the
+trust table; where it replaced a stale entry, that entry is gone afterwards.
+
+Exit status: 0 when every step was done; 1 when one was skipped or failed and the installation
+or removal is incomplete (the messages on stderr say why); 2 for a usage error.
+
+A running Claude Code session uses a new hook from its next tool call on. A running Codex app
+server uses it in threads started or resumed afterwards, but not in the threads it already has
+open ("Harnesses" above). T3 Code keeps one app server for all Codex threads: new threads get the
+hook at once, and threads that were open during the installation get it when T3 Code restarts
+its app server.
 
 ## Configuration
 
@@ -333,7 +413,7 @@ heavy = ["scripts/verify.sh"]            # further heavy patterns of this projec
 
 The command's own status; 75 when a measurement does not run (it gave up waiting, or the queue or
 the configuration cannot be used); 127 when the command cannot be started; 2 for a usage error of
-`berth` itself.
+`berth` itself. `berth install` and `berth uninstall` exit 1 when they could not do every step.
 
 ## Development
 

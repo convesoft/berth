@@ -1,0 +1,833 @@
+//! `berth install` and `berth uninstall` against fixture directories: the real binary, real
+//! files and, for the Codex trust step, the real `codex app-server` (which needs no login for
+//! `hooks/list`; those tests skip with a note when `codex` is not installed). Every run passes
+//! all target directories explicitly and points the environment's defaults into the fixture, so
+//! nothing outside it is touched. HOME stays as it is except in the test of the defaults,
+//! because a `codex` installed through mise needs the real HOME to start.
+
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const BERTH: &str = env!("CARGO_BIN_EXE_berth");
+
+/// The real `~/.claude/settings.json` of this machine, with other values: Claude Code's form.
+const SETTINGS: &str = r#"{
+  "env": {
+    "SOME_FLAG": "1",
+    "OTHER": "x"
+  },
+  "hooks": {},
+  "enableWorkflows": true,
+  "modelSettings": {
+    "claude-opus-5-5": {
+      "effortLevel": "xhigh"
+    }
+  },
+  "pluginConfigs": {
+    "p@market": {
+      "options": {
+        "ui_mode": "full"
+      }
+    }
+  },
+  "theme": "custom:omarchy"
+}
+"#;
+
+const HOOKS_JSON: &str = "{\n  \"hooks\": {}\n}\n";
+
+struct Fixture {
+    root: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Fixture {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let n = N.fetch_add(1, Ordering::SeqCst);
+        let root =
+            std::env::temp_dir().join(format!("berth-install-test-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for dir in ["bin", "config", "claude", "codex", "runtime"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        Fixture { root }
+    }
+
+    fn path(&self, rel: &str) -> PathBuf {
+        self.root.join(rel)
+    }
+
+    fn write(&self, rel: &str, text: &str) {
+        let path = self.path(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    fn read(&self, rel: &str) -> String {
+        fs::read_to_string(self.path(rel)).unwrap()
+    }
+
+    fn json(&self, rel: &str) -> Value {
+        serde_json::from_str(&self.read(rel)).unwrap()
+    }
+
+    fn hooks_file(&self) -> String {
+        self.path("codex/hooks.json").display().to_string()
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(BERTH);
+        command
+            .args(args)
+            .arg("--bin-dir")
+            .arg(self.path("bin"))
+            .arg("--config-dir")
+            .arg(self.path("config"))
+            .arg("--claude-dir")
+            .arg(self.path("claude"))
+            .arg("--codex-home")
+            .arg(self.path("codex"))
+            .env("XDG_CONFIG_HOME", self.path("config"))
+            .env("CLAUDE_CONFIG_DIR", self.path("claude"))
+            .env("CODEX_HOME", self.path("codex"))
+            .env("BERTH_CONFIG", self.path("config/berth/config.toml"))
+            .env("BERTH_RUNTIME_DIR", self.path("runtime"))
+            .env_remove("BERTH_BYPASS")
+            .env_remove("BERTH_SLOT");
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
+    }
+
+    /// Every file under the fixture with its content, apart from Codex's own state files.
+    fn snapshot(&self) -> BTreeMap<PathBuf, Vec<u8>> {
+        fn walk(dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+            for entry in fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else {
+                    out.insert(path.clone(), fs::read(&path).unwrap_or_default());
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(&self.root, &mut out);
+        out
+    }
+
+    fn backups(&self, dir: &str) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(self.path(dir))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".berth-backup-"))
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+fn assert_ok(out: &Output) {
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout:\n{}\nstderr:\n{}",
+        stdout(out),
+        stderr(out)
+    );
+}
+
+/// True when `codex app-server` can be started; a test that needs it prints why it skips.
+fn codex_available(test: &str) -> bool {
+    let ok = Command::new("codex")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !ok {
+        eprintln!("{test}: skipped, `codex` is not installed or does not start");
+    }
+    ok
+}
+
+/// The `PreToolUse` groups of a hook file without berth's group.
+fn without_berth(mut doc: Value, harness: &str) -> Value {
+    let suffix = format!("berth hook {harness}");
+    let groups = doc["hooks"]["PreToolUse"].as_array_mut().unwrap();
+    groups.retain(|g| {
+        !g["hooks"][0]["command"]
+            .as_str()
+            .unwrap_or("")
+            .ends_with(&suffix)
+    });
+    if groups.is_empty() {
+        doc["hooks"]
+            .as_object_mut()
+            .unwrap()
+            .shift_remove("PreToolUse");
+    }
+    doc
+}
+
+fn berth_command(f: &Fixture, harness: &str) -> String {
+    format!("{} hook {harness}", f.path("bin/berth").display())
+}
+
+#[test]
+fn a_fresh_install_into_empty_directories_creates_every_file() {
+    let f = Fixture::new();
+    let config = f.path("source.toml");
+    fs::write(&config, "slots = 2\n").unwrap();
+    let out = f.run(&[
+        "install",
+        "--no-codex",
+        "--config",
+        config.to_str().unwrap(),
+    ]);
+    assert_ok(&out);
+    let bin = f.path("bin/berth");
+    assert_eq!(fs::read(&bin).unwrap(), fs::read(BERTH).unwrap());
+    assert_eq!(
+        fs::metadata(&bin).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    assert_eq!(f.read("config/berth/config.toml"), "slots = 2\n");
+    let settings = f.json("claude/settings.json");
+    let handler = &settings["hooks"]["PreToolUse"][0];
+    assert_eq!(handler["matcher"], "Bash");
+    assert_eq!(handler["hooks"][0]["command"], berth_command(&f, "claude"));
+    assert_eq!(handler["hooks"][0]["timeout"], 10);
+    let mode = fs::metadata(f.path("claude/settings.json"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let text = stdout(&out);
+    assert!(text.contains("check   ok"), "{text}");
+    assert!(
+        text.contains(&format!(
+            "`cargo build` becomes `{} cargo build`",
+            bin.display()
+        )),
+        "{text}"
+    );
+    assert!(
+        f.backups("claude").is_empty(),
+        "no backup of a file that did not exist"
+    );
+}
+
+#[test]
+fn dry_run_shows_the_plan_and_changes_nothing() {
+    let f = Fixture::new();
+    f.write("claude/settings.json", SETTINGS);
+    f.write("codex/hooks.json", HOOKS_JSON);
+    let before = f.snapshot();
+    let codex = if codex_available("dry_run") {
+        vec![]
+    } else {
+        vec!["--no-codex"]
+    };
+    let mut args = vec!["install", "--dry-run"];
+    args.extend(&codex);
+    let out = f.run(&args);
+    assert_ok(&out);
+    assert_eq!(f.snapshot(), before);
+    let text = stdout(&out);
+    assert!(
+        text.contains(&format!(
+            "+            \"command\": \"{}\",",
+            berth_command(&f, "claude")
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("--- {}", f.path("claude/settings.json").display())),
+        "{text}"
+    );
+    if codex.is_empty() {
+        assert!(text.contains("+trusted_hash = \"sha256:"), "{text}");
+    }
+    assert!(text.contains("dry run: nothing was changed"), "{text}");
+
+    f.run(&["install", "--no-codex"]);
+    let before = f.snapshot();
+    assert_ok(&f.run(&["uninstall", "--dry-run"]));
+    assert_eq!(f.snapshot(), before);
+}
+
+#[test]
+fn a_second_install_changes_nothing() {
+    let f = Fixture::new();
+    f.write("claude/settings.json", SETTINGS);
+    assert_ok(&f.run(&["install", "--no-codex"]));
+    let before = f.snapshot();
+    let out = f.run(&["install", "--no-codex"]);
+    assert_ok(&out);
+    assert_eq!(f.snapshot(), before);
+    let text = stdout(&out);
+    assert!(text.contains("claude  keep"), "{text}");
+    assert!(text.contains("binary  keep"), "{text}");
+    assert!(!text.contains("wrote"), "{text}");
+}
+
+#[test]
+fn other_keys_and_hooks_survive_and_uninstall_restores_the_file_byte_for_byte() {
+    let f = Fixture::new();
+    let original = SETTINGS.replace(
+        "\"hooks\": {},",
+        r#""hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Edit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "lint-edits"
+          }
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "audit-bash",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "notify"
+          }
+        ]
+      }
+    ]
+  },"#,
+    );
+    f.write("claude/settings.json", &original);
+    assert_ok(&f.run(&["install", "--no-codex"]));
+    let installed = f.json("claude/settings.json");
+    assert_eq!(
+        installed["hooks"]["PreToolUse"].as_array().unwrap().len(),
+        3
+    );
+    assert_eq!(
+        installed["hooks"]["PreToolUse"][2]["hooks"][0]["command"],
+        berth_command(&f, "claude")
+    );
+    let original_doc: Value = serde_json::from_str(&original).unwrap();
+    assert_eq!(without_berth(installed, "claude"), original_doc);
+    let doc = f.json("claude/settings.json");
+    let keys: Vec<&str> = doc
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "env",
+            "hooks",
+            "enableWorkflows",
+            "modelSettings",
+            "pluginConfigs",
+            "theme"
+        ]
+    );
+    let backups = f.backups("claude");
+    assert_eq!(backups.len(), 1);
+    assert_eq!(f.read(&format!("claude/{}", backups[0])), original);
+
+    let out = f.run(&["uninstall", "--no-codex"]);
+    assert_ok(&out);
+    assert_eq!(f.read("claude/settings.json"), original);
+    assert!(!f.path("bin/berth").exists());
+    assert!(stdout(&out).contains("uninstall leaves the configuration and the caches in place"));
+}
+
+#[test]
+fn a_file_in_another_form_comes_back_semantically() {
+    let f = Fixture::new();
+    let original = r#"{"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "audit"}]}]}, "theme": "dark"}"#;
+    f.write("claude/settings.json", original);
+    assert_ok(&f.run(&["install", "--no-codex"]));
+    assert_ok(&f.run(&["uninstall", "--no-codex"]));
+    let restored = f.json("claude/settings.json");
+    assert_eq!(restored, serde_json::from_str::<Value>(original).unwrap());
+    assert_ne!(
+        f.read("claude/settings.json"),
+        original,
+        "reformatted, not byte for byte"
+    );
+}
+
+#[test]
+fn an_older_berth_entry_with_another_path_is_updated_not_duplicated() {
+    let f = Fixture::new();
+    let original = r#"{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "audit-bash"
+          },
+          {
+            "type": "command",
+            "command": "/old/place/berth hook claude",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
+"#;
+    f.write("claude/settings.json", original);
+    let out = f.run(&["install", "--no-codex"]);
+    assert_ok(&out);
+    assert_eq!(
+        f.read("claude/settings.json"),
+        original.replace("/old/place/berth hook claude", &berth_command(&f, "claude"))
+    );
+    assert!(stdout(&out).contains("-            \"command\": \"/old/place/berth hook claude\","));
+    assert_ok(&f.run(&["uninstall", "--no-codex"]));
+    let left = f.json("claude/settings.json");
+    let handlers = left["hooks"]["PreToolUse"][0]["hooks"].as_array().unwrap();
+    assert_eq!(handlers.len(), 1);
+    assert_eq!(handlers[0]["command"], "audit-bash");
+}
+
+/// This machine's Codex `config.toml`, shortened: stale trust entries of hooks that no longer
+/// exist, among other tables and comments.
+fn stale_codex_config(f: &Fixture) -> String {
+    let h = f.hooks_file();
+    format!(
+        r#"service_tier = "fast"
+model = "gpt-6.1-sol"
+model_reasoning_effort = "medium"
+[tui]
+screen_reader_detection_done = true
+
+[hooks.state]
+
+[hooks.state."{h}:pre_tool_use:0:0"]
+trusted_hash = "sha256:e87180aa7a845a4e8671c742154d02f3336ff1693cd84353786950676a35b646"
+
+[hooks.state."{h}:permission_request:0:0"]
+trusted_hash = "sha256:59a36501523d6a8b85cc02c3a736ad805de653ce908e10b602125d648115300c"
+
+[hooks.state."{h}:stop:0:0"]
+trusted_hash = "sha256:8fa5975ee559d019faf357e2e7880255e6b26a108505ece97171c4988eef96e9"
+
+[projects."/home/me/src/mara"]
+trust_level = "trusted"
+
+# Disk-backed temp dir for agent work; /tmp is RAM-backed with a per-user quota.
+[shell_environment_policy]
+set = {{ TMPDIR = "/home/me/.tmp/codex" }}
+"#
+    )
+}
+
+fn trusted_hash_line(text: &str, key: &str) -> Option<String> {
+    let header = format!("[hooks.state.\"{key}\"]");
+    let mut lines = text.lines().skip_while(|l| *l != header);
+    lines.next()?;
+    lines.next().map(str::to_string)
+}
+
+#[test]
+fn codex_replaces_a_stale_trust_entry_and_uninstall_removes_it() {
+    if !codex_available("codex_replaces_a_stale_trust_entry") {
+        return;
+    }
+    let f = Fixture::new();
+    let config = stale_codex_config(&f);
+    f.write("codex/hooks.json", HOOKS_JSON);
+    f.write("codex/config.toml", &config);
+    let out = f.run(&["install", "--no-claude"]);
+    assert_ok(&out);
+    let key = format!("{}:pre_tool_use:0:0", f.hooks_file());
+    assert!(
+        stdout(&out).contains(&format!(
+            "codex   trusted  {key} (Codex: trustStatus trusted)"
+        )),
+        "{}",
+        stdout(&out)
+    );
+    let hooks = f.json("codex/hooks.json");
+    assert_eq!(
+        hooks["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
+        berth_command(&f, "codex")
+    );
+    let installed = f.read("codex/config.toml");
+    let line = trusted_hash_line(&installed, &key).unwrap();
+    assert!(
+        line.starts_with("trusted_hash = \"sha256:") && !line.contains("e87180aa"),
+        "{line}"
+    );
+    let old_line = trusted_hash_line(&config, &key).unwrap();
+    assert_eq!(
+        installed,
+        config.replace(&old_line, &line),
+        "only the stale hash changed"
+    );
+    assert!(stdout(&out).contains("check   ok       berth hook codex"));
+
+    let again = f.run(&["install", "--no-claude"]);
+    assert_ok(&again);
+    assert_eq!(f.read("codex/config.toml"), installed);
+    assert!(stdout(&again).contains("codex   keep"));
+
+    assert_ok(&f.run(&["uninstall", "--no-claude"]));
+    assert_eq!(f.read("codex/hooks.json"), HOOKS_JSON, "byte for byte");
+    let stale = format!("[hooks.state.\"{key}\"]\n{old_line}\n\n");
+    assert_eq!(f.read("codex/config.toml"), config.replace(&stale, ""));
+}
+
+#[test]
+fn codex_appends_trust_and_uninstall_restores_config_byte_for_byte() {
+    if !codex_available("codex_appends_trust") {
+        return;
+    }
+    let f = Fixture::new();
+    let hooks = r#"{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Edit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "lint-edits"
+          }
+        ]
+      }
+    ]
+  }
+}
+"#;
+    let config = format!(
+        "model = \"m\"\n\n[hooks.state.\"{}:pre_tool_use:0:0\"]\ntrusted_hash = \"sha256:user\"\n",
+        f.hooks_file()
+    );
+    f.write("codex/hooks.json", hooks);
+    f.write("codex/config.toml", &config);
+    let out = f.run(&["install", "--no-claude"]);
+    assert_ok(&out);
+    let key = format!("{}:pre_tool_use:1:0", f.hooks_file());
+    let installed = f.read("codex/config.toml");
+    let line = trusted_hash_line(&installed, &key).unwrap();
+    assert_eq!(
+        installed,
+        format!("{config}\n[hooks.state.\"{key}\"]\n{line}\n")
+    );
+    assert_eq!(f.backups("codex").len(), 2);
+
+    assert_ok(&f.run(&["uninstall", "--no-claude"]));
+    assert_eq!(f.read("codex/hooks.json"), hooks);
+    assert_eq!(f.read("codex/config.toml"), config);
+}
+
+#[test]
+fn codex_trust_as_the_only_hooks_entry_comes_and_goes_byte_for_byte() {
+    if !codex_available("codex_trust_as_the_only_hooks_entry") {
+        return;
+    }
+    let f = Fixture::new();
+    let config = "model = \"gpt-6.1-sol\"\nmodel_reasoning_effort = \"low\"\n";
+    f.write("codex/hooks.json", HOOKS_JSON);
+    f.write("codex/config.toml", config);
+    assert_ok(&f.run(&["install", "--no-claude"]));
+    assert!(
+        f.read("codex/config.toml")
+            .starts_with(&format!("{config}\n[hooks.state."))
+    );
+    assert_ok(&f.run(&["uninstall", "--no-claude"]));
+    assert_eq!(f.read("codex/config.toml"), config);
+    assert_eq!(f.read("codex/hooks.json"), HOOKS_JSON);
+}
+
+#[test]
+fn codex_uninstall_moves_the_trust_of_hooks_added_after_berth() {
+    if !codex_available("codex_uninstall_moves_trust") {
+        return;
+    }
+    let f = Fixture::new();
+    f.write("codex/hooks.json", HOOKS_JSON);
+    f.write("codex/config.toml", "model = \"m\"\n");
+    assert_ok(&f.run(&["install", "--no-claude"]));
+    // The user adds a hook after berth's and trusts it.
+    let mut hooks = f.json("codex/hooks.json");
+    hooks["hooks"]["PreToolUse"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!(
+        {"matcher": "Bash", "hooks": [{"type": "command", "command": "audit"}]}));
+    f.write(
+        "codex/hooks.json",
+        &serde_json::to_string_pretty(&hooks).unwrap(),
+    );
+    let h = f.hooks_file();
+    let mut config = f.read("codex/config.toml");
+    config.push_str(&format!(
+        "\n[hooks.state.\"{h}:pre_tool_use:1:0\"]\ntrusted_hash = \"sha256:audit\"\n"
+    ));
+    f.write("codex/config.toml", &config);
+
+    assert_ok(&f.run(&["uninstall", "--no-claude"]));
+    let left = f.json("codex/hooks.json");
+    assert_eq!(
+        left["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
+        "audit"
+    );
+    assert_eq!(
+        f.read("codex/config.toml"),
+        format!(
+            "model = \"m\"\n\n[hooks.state.\"{h}:pre_tool_use:0:0\"]\ntrusted_hash = \"sha256:audit\"\n"
+        )
+    );
+}
+
+#[test]
+fn without_codex_the_codex_step_is_skipped_and_the_install_is_incomplete() {
+    let f = Fixture::new();
+    f.write("claude/settings.json", SETTINGS);
+    f.write("codex/hooks.json", HOOKS_JSON);
+    let out = f
+        .command(&["install"])
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("berth: codex: codex is not installed (not found on PATH)"),
+        "{err}"
+    );
+    assert!(err.contains("the installation is incomplete"), "{err}");
+    assert_eq!(f.read("codex/hooks.json"), HOOKS_JSON);
+    assert!(!f.path("codex/config.toml").exists());
+    assert_eq!(
+        f.json("claude/settings.json")["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
+        berth_command(&f, "claude")
+    );
+}
+
+#[test]
+fn uninstall_works_on_partial_and_empty_installations() {
+    let f = Fixture::new();
+    let nothing = f.run(&["uninstall"]);
+    assert_ok(&nothing);
+    let text = stdout(&nothing);
+    assert!(text.contains("claude  absent"), "{text}");
+    assert!(text.contains("binary  absent"), "{text}");
+
+    f.write("claude/settings.json", SETTINGS);
+    f.write("codex/hooks.json", HOOKS_JSON);
+    assert_ok(&f.run(&["install", "--no-codex"]));
+    fs::remove_file(f.path("bin/berth")).unwrap();
+    let out = f.run(&["uninstall"]);
+    assert_ok(&out);
+    assert_eq!(f.read("claude/settings.json"), SETTINGS);
+    assert_eq!(f.read("codex/hooks.json"), HOOKS_JSON);
+    assert!(stdout(&out).contains("codex   keep"), "{}", stdout(&out));
+}
+
+#[test]
+fn another_program_called_berth_is_never_replaced_or_removed() {
+    let f = Fixture::new();
+    f.write("bin/berth", "#!/bin/sh\necho other\n");
+    f.write("claude/settings.json", SETTINGS);
+    let out = f.run(&["install", "--no-codex"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("exists and is not berth"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(f.read("bin/berth"), "#!/bin/sh\necho other\n");
+    assert_eq!(
+        f.read("claude/settings.json"),
+        SETTINGS,
+        "no hook naming a foreign berth"
+    );
+    assert_ok(&f.run(&["uninstall", "--no-codex"]));
+    assert_eq!(f.read("bin/berth"), "#!/bin/sh\necho other\n");
+}
+
+#[test]
+fn an_existing_configuration_is_kept_and_an_invalid_one_is_not_installed() {
+    let f = Fixture::new();
+    let bad = f.path("bad.toml");
+    fs::write(&bad, "slots = \"many\"\n").unwrap();
+    let out = f.run(&[
+        "install",
+        "--no-claude",
+        "--no-codex",
+        "--config",
+        bad.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("is not a valid berth configuration"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!f.path("config/berth/config.toml").exists());
+
+    f.write("config/berth/config.toml", "slots = 3\n");
+    let good = f.path("good.toml");
+    fs::write(&good, "slots = 9\n").unwrap();
+    let out = f.run(&[
+        "install",
+        "--no-claude",
+        "--no-codex",
+        "--config",
+        good.to_str().unwrap(),
+    ]);
+    assert_ok(&out);
+    assert_eq!(f.read("config/berth/config.toml"), "slots = 3\n");
+    assert!(stdout(&out).contains("exists; install never overwrites it; --config is not copied"));
+    assert_ok(&f.run(&["uninstall", "--no-claude", "--no-codex"]));
+    assert_eq!(f.read("config/berth/config.toml"), "slots = 3\n");
+}
+
+#[test]
+fn an_invalid_settings_file_is_left_alone() {
+    let f = Fixture::new();
+    f.write("claude/settings.json", "{\"hooks\": ");
+    let out = f.run(&["install", "--no-codex"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("not valid JSON"), "{}", stderr(&out));
+    assert_eq!(f.read("claude/settings.json"), "{\"hooks\": ");
+    // The binary stays while a hook may still name it.
+    let out = f.run(&["uninstall", "--no-codex"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("kept, because a hook may still name it"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(f.path("bin/berth").exists());
+}
+
+#[test]
+fn a_settings_file_that_is_a_symlink_is_changed_where_it_points() {
+    let f = Fixture::new();
+    f.write("dotfiles/settings.json", SETTINGS);
+    std::os::unix::fs::symlink(
+        f.path("dotfiles/settings.json"),
+        f.path("claude/settings.json"),
+    )
+    .unwrap();
+    assert_ok(&f.run(&["install", "--no-codex"]));
+    assert!(
+        fs::symlink_metadata(f.path("claude/settings.json"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(
+        f.read("dotfiles/settings.json")
+            .contains("berth hook claude")
+    );
+    assert_ok(&f.run(&["uninstall", "--no-codex"]));
+    assert_eq!(f.read("dotfiles/settings.json"), SETTINGS);
+}
+
+#[test]
+fn the_defaults_lie_under_home() {
+    let f = Fixture::new();
+    let home = f.path("home");
+    fs::create_dir_all(&home).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(BERTH)
+            .args(args)
+            .env("HOME", &home)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("CODEX_HOME")
+            .env("BERTH_CONFIG", f.path("config/berth/config.toml"))
+            .env("BERTH_RUNTIME_DIR", f.path("runtime"))
+            .output()
+            .unwrap()
+    };
+    let out = run(&["install", "--no-codex"]);
+    assert_ok(&out);
+    assert!(home.join(".local/bin/berth").is_file());
+    let settings: Value =
+        serde_json::from_str(&fs::read_to_string(home.join(".claude/settings.json")).unwrap())
+            .unwrap();
+    let expected = format!("{} hook claude", home.join(".local/bin/berth").display());
+    assert_eq!(
+        settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
+        expected
+    );
+    assert!(stdout(&out).contains(&format!(
+        "{} (no file",
+        home.join(".config/berth/config.toml").display()
+    )));
+    assert_ok(&run(&["uninstall", "--no-codex"]));
+    assert!(!home.join(".local/bin/berth").exists());
+    assert_eq!(
+        fs::read_to_string(home.join(".claude/settings.json")).unwrap(),
+        "{\n  \"hooks\": {}\n}\n"
+    );
+}
+
+#[test]
+fn usage_errors_exit_2_and_change_nothing() {
+    let f = Fixture::new();
+    let before = f.snapshot();
+    for args in [
+        vec!["install", "--bogus"],
+        vec!["uninstall", "--config", "x"],
+        vec!["install", "--bin-dir="],
+    ] {
+        // Should the parser ever accept these, the defaults still point into the fixture.
+        let out = Command::new(BERTH)
+            .args(&args)
+            .env("HOME", f.path("home"))
+            .env("XDG_CONFIG_HOME", f.path("config"))
+            .env("CLAUDE_CONFIG_DIR", f.path("claude"))
+            .env("CODEX_HOME", f.path("codex"))
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(stderr(&out).starts_with("berth: "), "{args:?}");
+    }
+    assert_eq!(f.snapshot(), before);
+}
