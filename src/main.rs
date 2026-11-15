@@ -3,6 +3,7 @@
 
 mod config;
 mod hook;
+mod install;
 mod launch;
 mod project;
 mod run;
@@ -14,6 +15,7 @@ const USAGE: &str = "\
 usage: berth [-x|--exclusive] [--] <command> [args...]   run a heavy command in a slot
        berth hook <claude|codex>                        PreToolUse hook: JSON on stdin and stdout
        berth status                                     show slots and queue
+       berth install|uninstall [--dry-run] [options]    put berth into the user's configuration
        berth --help | --version";
 
 fn main() -> ExitCode {
@@ -32,6 +34,8 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("hook") => hook::main(&args[1..]),
+        Some("install") => install::install(&args[1..]),
+        Some("uninstall") => install::uninstall(&args[1..]),
         Some("status") => slots::status(),
         Some(_) => run::main(&args),
     }
