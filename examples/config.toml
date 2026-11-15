@@ -1,0 +1,64 @@
+# berth configuration for this machine's two projects, mara and nx-rust.
+# Copy it to ~/.config/berth/config.toml, or point BERTH_CONFIG at it.
+# The pattern language is described in README.md, "Command patterns".
+
+# Commands that are never heavy, whatever project they run in.
+light = [
+  # mara, scripts/verify.sh (branch plan-execution-architecture): `check` only compares the
+  # hashes of a stored receipt and builds nothing.
+  "scripts/verify.sh check",
+  # nx-rust: the verdaccio registry for the e2e tests is a server that runs until stopped; it
+  # must not hold a slot.
+  "nx local-registry",
+  "nx run *:local-registry",
+]
+
+# Projects without a table of their own, including scratch copies under $TMPDIR (project
+# `misc`), where the timing spikes of nx-rust may run "on a real workspace".
+[project.default]
+exclusive = [
+  "hyperfine",
+  "cargo bench",
+  "time cargo affected",
+]
+
+[project.mara]
+exclusive = [
+  # crates/mara/tests/performance (branch chore/clear-worktree-for-rewrite, which AGENTS.md
+  # there runs as `cargo test --package mara --test performance --release --locked`) times the
+  # real binary in CPU time and asserts on growth per corpus doubling. Its scaling tests are
+  # `#[cfg_attr(debug_assertions, ignore)]`, so they run in every release-profile test run that
+  # includes the target: `--test performance`, `-p mara`, `--workspace`, or no selection at the
+  # workspace root. Debug runs (`cargo test --workspace --locked`) only count work and stay
+  # shared. A release run of another package alone also matches; that costs a wait, not a
+  # failure.
+  "cargo {test,t} {--release,-r,--profile=release}",
+  "cargo {test,t} --profile release",
+  "cargo nextest run {--release,-r,--cargo-profile=release}",
+  "cargo nextest run --cargo-profile release",
+  "hyperfine",
+]
+heavy = [
+  # scripts/verify.sh (branch plan-execution-architecture) runs cargo build, clippy, nextest and
+  # doctests, all in the debug profile: heavy, but no mode of it runs the performance test.
+  "scripts/verify.sh",
+]
+
+[project.nx-rust]
+exclusive = [
+  # The plugin infers a `bench` target (`cargo bench`, `parallelism: false`) for crates with
+  # benches, such as the fixture crate nx-rust/test/fixtures/binary-tests/rust/crates/benched.
+  # No checked-in test asserts on time.
+  "cargo bench",
+  "nx bench",
+  "nx *:bench",
+  "nx *:bench:*",
+  "nx {-t,--target,--targets} *bench*",
+  "nx {--target,--targets}=*bench*",
+  # Spikes .zban/nxr-3qe5zj.md and .zban/nxr-3k3z1j.md time `cargo affected status`, `collect`
+  # and `collect --diff` by hand, against a plain full test run. (.zban/nxr-4t05gq.md compares
+  # selections, not times.)
+  "hyperfine",
+  "time cargo affected",
+  "time cargo {test,nextest}",
+]
