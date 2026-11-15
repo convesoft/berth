@@ -1,0 +1,801 @@
+//! Slots, the queue, exclusive mode and transparency, with the real binary, real locks and tiny
+//! commands. Every test has its own runtime directory, configuration and slice name, and asserts
+//! on order and state rather than on timings, since other work loads the machine meanwhile.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+const BERTH: &str = env!("CARGO_BIN_EXE_berth");
+/// Upper bound for anything a test waits for; reached only when something is broken.
+const PATIENCE: Duration = Duration::from_secs(30);
+
+/// A test's own directory: configuration, runtime directory, log, gates and the output of the
+/// `berth` processes it starts in the background.
+struct Env {
+    dir: PathBuf,
+    slice: String,
+    children: HashMap<String, Child>,
+}
+
+impl Env {
+    fn new(config: &str) -> Env {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let n = COUNT.fetch_add(1, Ordering::SeqCst);
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("berth-test-{pid}-{n}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("run")).unwrap();
+        // Commands of the test loop only while this file exists, so none outlives the test.
+        fs::write(dir.join("alive"), "").unwrap();
+        // Once commands run in systemd scopes, they do so in a slice of this test alone.
+        let slice = format!("berthtest{pid}n{n}");
+        let env = Env {
+            dir,
+            slice,
+            children: HashMap::new(),
+        };
+        env.configure(config);
+        env
+    }
+
+    fn configure(&self, config: &str) {
+        let text = format!("slice = \"{}\"\n{config}", self.slice);
+        fs::write(self.dir.join("config.toml"), text).unwrap();
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.join(name)
+    }
+
+    fn slots_dir(&self) -> PathBuf {
+        self.path("run/slots")
+    }
+
+    fn berth(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(BERTH);
+        command
+            .args(args)
+            .current_dir(&self.dir)
+            .env("BERTH_CONFIG", self.path("config.toml"))
+            .env("BERTH_RUNTIME_DIR", self.path("run"))
+            .env_remove("BERTH_SLOT")
+            .env_remove("BERTH_BYPASS");
+        command
+    }
+
+    fn output(&self, args: &[&str]) -> Output {
+        self.berth(args).stdin(Stdio::null()).output().unwrap()
+    }
+
+    /// Starts `berth args` in the background; its stdout and stderr go to `<name>.out` and
+    /// `<name>.err`. Returns the pid of `berth`.
+    fn spawn(&mut self, name: &str, args: &[&str]) -> u32 {
+        let mut command = self.berth(args);
+        self.spawn_command(name, &mut command)
+    }
+
+    fn spawn_command(&mut self, name: &str, command: &mut Command) -> u32 {
+        let out = fs::File::create(self.path(&format!("{name}.out"))).unwrap();
+        let err = fs::File::create(self.path(&format!("{name}.err"))).unwrap();
+        let child = command
+            .stdin(Stdio::null())
+            .stdout(out)
+            .stderr(err)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        self.children.insert(name.to_string(), child);
+        pid
+    }
+
+    /// Starts a command that logs its start, runs until `release(name)`, then logs its end.
+    fn spawn_holder(&mut self, name: &str, berth_args: &[&str]) -> u32 {
+        let script = format!(
+            "echo start {name} >> log; {}; echo end {name} >> log",
+            gate_loop(&format!("gate.{name}"))
+        );
+        let mut args = berth_args.to_vec();
+        args.extend(["sh", "-c", &script]);
+        self.spawn(name, &args)
+    }
+
+    /// Starts a command that only logs that it ran.
+    fn spawn_logger(&mut self, name: &str, berth_args: &[&str]) -> u32 {
+        let script = format!("echo start {name} >> log; echo end {name} >> log");
+        let mut args = berth_args.to_vec();
+        args.extend(["sh", "-c", &script]);
+        self.spawn(name, &args)
+    }
+
+    fn release(&self, name: &str) {
+        fs::write(self.path(&format!("gate.{name}")), "").unwrap();
+    }
+
+    fn read(&self, name: &str) -> String {
+        fs::read_to_string(self.path(name)).unwrap_or_default()
+    }
+
+    fn stderr(&self, name: &str) -> String {
+        self.read(&format!("{name}.err"))
+    }
+
+    fn log(&self) -> Vec<String> {
+        self.read("log").lines().map(str::to_string).collect()
+    }
+
+    fn logged(&self, line: &str) -> bool {
+        self.log().iter().any(|l| l == line)
+    }
+
+    fn index(&self, line: &str) -> usize {
+        let log = self.log();
+        log.iter()
+            .position(|l| l == line)
+            .unwrap_or_else(|| panic!("{line:?} not in log {log:?}"))
+    }
+
+    fn wait_until(&self, what: &str, condition: impl Fn() -> bool) {
+        let deadline = Instant::now() + PATIENCE;
+        while !condition() {
+            if Instant::now() > deadline {
+                panic!("timed out waiting until {what}; log: {:?}", self.log());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn wait_started(&self, name: &str) {
+        let line = format!("start {name}");
+        self.wait_until(&line.clone(), || self.logged(&line));
+    }
+
+    fn wait_stderr(&self, name: &str, text: &str) {
+        self.wait_until(&format!("{name} prints {text:?}"), || {
+            self.stderr(name).contains(text)
+        });
+    }
+
+    fn wait_exit(&mut self, name: &str) -> ExitStatus {
+        let child = self.children.get_mut(name).unwrap();
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status;
+            }
+            if Instant::now() > deadline {
+                panic!("{name} did not exit; stderr: {}", self.stderr(name));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Tickets in the queue directory, live or not.
+    fn ticket_files(&self) -> Vec<String> {
+        let Ok(dir) = fs::read_dir(self.slots_dir()) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = dir
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| n.contains('-'))
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(self.path("alive"));
+        for child in self.children.values_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let _ = Command::new("systemctl")
+            .args(["--user", "stop", &format!("{}.slice", self.slice)])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        for dir in [self.path("run"), self.slots_dir()] {
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o755));
+        }
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// A shell loop that ends when `gate` appears, when the test ends, or after a minute.
+fn gate_loop(gate: &str) -> String {
+    format!(
+        "i=0; while [ ! -e {gate} ] && [ -e alive ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done"
+    )
+}
+
+fn stderr_lines(text: &str) -> Vec<&str> {
+    text.lines().filter(|l| l.starts_with("berth:")).collect()
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn kill(pid: u32, signal: i32) {
+    assert_eq!(unsafe { libc::kill(pid as libc::pid_t, signal) }, 0);
+}
+
+#[test]
+fn at_most_slots_commands_run_at_once() {
+    let mut env = Env::new("slots = 2\nwait_shared_secs = 120\n");
+    let names: Vec<String> = (0..6).map(|i| format!("c{i}")).collect();
+    let script = |name: &str| {
+        format!(
+            "echo start {name} >> log; {}; sleep 0.2; echo end {name} >> log",
+            gate_loop("go")
+        )
+    };
+    for name in &names {
+        env.spawn(name, &["sh", "-c", &script(name)]);
+    }
+    env.wait_until("two run and four wait", || {
+        let waiting = names
+            .iter()
+            .filter(|n| env.stderr(n).contains("waiting for a slot"))
+            .count();
+        let started = env.log().iter().filter(|l| l.starts_with("start")).count();
+        waiting == 4 && started == 2
+    });
+    fs::write(env.path("go"), "").unwrap();
+    for name in &names {
+        assert!(env.wait_exit(name).success());
+    }
+    let log = env.log();
+    let (mut running, mut most) = (0, 0);
+    for line in &log {
+        if line.starts_with("start") {
+            running += 1;
+            most = most.max(running);
+        } else {
+            running -= 1;
+        }
+    }
+    assert_eq!(log.len(), 12, "{log:?}");
+    assert_eq!(most, 2, "{log:?}");
+}
+
+#[test]
+fn waiters_start_in_arrival_order_and_print_their_position_when_it_changes() {
+    let mut env = Env::new("slots = 1\nwait_shared_secs = 120\n");
+    env.spawn_holder("h", &[]);
+    env.wait_started("h");
+    let names = ["a", "b", "c", "d"];
+    for (i, name) in names.iter().enumerate() {
+        env.spawn_holder(name, &[]);
+        env.wait_stderr(name, &format!("position {} in the queue", i + 1));
+    }
+    env.release("h");
+    for (i, name) in names.iter().enumerate() {
+        env.wait_started(name);
+        // The waiters behind have moved up by one: each says so once.
+        for (j, behind) in names.iter().enumerate().skip(i + 1) {
+            env.wait_stderr(behind, &format!("position {} in the queue", j - i));
+        }
+        env.release(name);
+    }
+    for name in names {
+        assert!(env.wait_exit(name).success());
+    }
+    let starts: Vec<String> = env
+        .log()
+        .into_iter()
+        .filter(|l| l.starts_with("start"))
+        .collect();
+    assert_eq!(
+        starts,
+        ["start h", "start a", "start b", "start c", "start d"]
+    );
+    let d = env.stderr("d");
+    let expected: Vec<String> = (1..=4)
+        .rev()
+        .map(|p| format!("berth: waiting for a slot, position {p} in the queue"))
+        .collect();
+    assert_eq!(stderr_lines(&d), expected, "stderr of d: {d}");
+}
+
+#[test]
+fn nested_call_runs_at_once_in_the_outer_slot() {
+    let env = Env::new("slots = 1\nwait_shared_secs = 120\n");
+    let out = env.output(&[
+        "sh",
+        "-c",
+        r#"berth_slot=$BERTH_SLOT; "$0" sh -c 'echo inner "$BERTH_SLOT"'; "$0" -x true; echo "$berth_slot" > outer.slot"#,
+        BERTH,
+    ]);
+    let stderr = text(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    let slot = env.read("outer.slot").trim().to_string();
+    assert!(slot.contains('-'), "BERTH_SLOT of the command: {slot:?}");
+    assert_eq!(text(&out.stdout), format!("inner {slot}\n"));
+    assert_eq!(
+        stderr_lines(&stderr),
+        [format!(
+            "berth: inside the shared slot of berth pid {}: running, but not exclusively",
+            slot.split('-').nth(1).unwrap()
+        )],
+        "{stderr}"
+    );
+}
+
+#[test]
+fn stale_or_forged_slot_names_grant_nothing() {
+    let mut env = Env::new("slots = 1\nwait_shared_secs = 120\n");
+    let out = env.output(&["sh", "-c", "echo $BERTH_SLOT"]);
+    let stale = text(&out.stdout).trim().to_string();
+    env.spawn_holder("h", &[]);
+    env.wait_started("h");
+    let h_slot = env.ticket_files().pop().unwrap();
+    env.spawn_holder("x", &["-x"]);
+    env.wait_stderr("x", "exclusive: waiting");
+    let x_slot = env
+        .ticket_files()
+        .into_iter()
+        .find(|n| *n != h_slot)
+        .unwrap();
+    // A finished command's slot, a waiting ticket, nonsense and a path out of the queue.
+    for (i, value) in [stale.as_str(), &x_slot, "1-1", "../../alive", ""]
+        .into_iter()
+        .enumerate()
+    {
+        let name = format!("w{i}");
+        let mut command = env.berth(&["true"]);
+        command.env("BERTH_SLOT", value);
+        env.spawn_command(&name, &mut command);
+        env.wait_stderr(&name, "waiting for a slot");
+    }
+    env.release("h");
+    env.wait_started("x");
+    env.release("x");
+    for i in 0..5 {
+        assert!(env.wait_exit(&format!("w{i}")).success());
+    }
+}
+
+#[test]
+fn exclusive_waits_for_running_commands_holds_back_later_ones_and_overtakes_earlier_ones() {
+    let mut env = Env::new("slots = 2\nwait_shared_secs = 120\nwait_exclusive_secs = 120\n");
+    env.spawn_holder("h1", &[]);
+    env.spawn_holder("h2", &[]);
+    env.wait_started("h1");
+    env.wait_started("h2");
+    env.spawn_logger("early", &[]);
+    env.wait_stderr("early", "position 1 in the queue");
+    env.spawn_holder("x", &["--exclusive"]);
+    env.wait_stderr("x", "exclusive: waiting for 2 running commands to finish");
+    env.wait_stderr(
+        "early",
+        "position 2 in the queue, behind an exclusive command",
+    );
+    env.spawn_logger("late", &[]);
+    env.wait_stderr("late", "position 3 in the queue");
+
+    env.release("h1");
+    env.wait_stderr("x", "exclusive: waiting for 1 running command to finish");
+    // A slot is free now, yet a new shared command waits behind the measurement.
+    env.spawn_logger("later", &[]);
+    env.wait_stderr("later", "behind an exclusive command");
+
+    env.release("h2");
+    env.wait_started("x");
+    env.spawn_logger("during", &[]);
+    env.wait_stderr("during", "behind an exclusive command");
+    env.release("x");
+    for name in ["early", "late", "later", "during", "x", "h1", "h2"] {
+        assert!(env.wait_exit(name).success(), "{name}");
+    }
+    let x_start = env.index("start x");
+    assert!(x_start > env.index("end h1"));
+    assert!(x_start > env.index("end h2"));
+    let x_end = env.index("end x");
+    for name in ["early", "late", "later", "during"] {
+        assert!(env.index(&format!("start {name}")) > x_end, "{name}");
+    }
+}
+
+#[test]
+fn exclusive_commands_run_one_after_another_in_arrival_order() {
+    let mut env = Env::new("slots = 2\nwait_shared_secs = 120\nwait_exclusive_secs = 120\n");
+    env.spawn_holder("h", &[]);
+    env.wait_started("h");
+    env.spawn_holder("x1", &["-x"]);
+    env.wait_stderr("x1", "exclusive: waiting for 1 running command");
+    env.spawn_holder("x2", &["-x"]);
+    env.wait_stderr("x2", "exclusive: waiting, position 2 in the queue");
+    env.spawn_logger("s", &[]);
+    env.wait_stderr("s", "position 3 in the queue");
+    env.release("h");
+    env.wait_started("x1");
+    env.wait_stderr("x2", "exclusive: waiting for 1 running command");
+    env.release("x1");
+    env.wait_started("x2");
+    env.release("x2");
+    assert!(env.wait_exit("s").success());
+    let starts: Vec<String> = env
+        .log()
+        .into_iter()
+        .filter(|l| l.starts_with("start"))
+        .collect();
+    assert_eq!(starts, ["start h", "start x1", "start x2", "start s"]);
+    assert!(env.index("start x2") > env.index("end x1"));
+}
+
+#[test]
+fn shared_command_runs_anyway_after_the_wait_limit_even_behind_a_measurement() {
+    let mut env = Env::new("slots = 1\nwait_shared_secs = 1\n");
+    for (holder, berth_args) in [("h", &[][..]), ("x", &["-x"][..])] {
+        env.spawn_holder(holder, berth_args);
+        env.wait_started(holder);
+        let waiter = format!("w{holder}");
+        env.spawn_logger(&waiter, &[]);
+        assert!(env.wait_exit(&waiter).success());
+        assert!(env.logged(&format!("end {waiter}")));
+        let stderr = env.stderr(&waiter);
+        assert!(
+            stderr.contains("for a slot (wait_shared_secs); running without one"),
+            "{stderr}"
+        );
+        assert!(!env.logged(&format!("end {holder}")));
+        env.release(holder);
+        assert!(env.wait_exit(holder).success());
+    }
+}
+
+#[test]
+fn exclusive_command_gives_up_after_its_wait_limit_without_running() {
+    let mut env = Env::new("slots = 1\nwait_exclusive_secs = 1\n");
+    env.spawn_holder("h", &[]);
+    env.wait_started("h");
+    let out = env.output(&["-x", "sh", "-c", "touch ran"]);
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(75), "{stderr}");
+    assert_eq!(
+        stderr_lines(&stderr).last(),
+        Some(&"berth: machine busy, retry later")
+    );
+    assert!(!env.path("ran").exists());
+    assert_eq!(
+        env.ticket_files().len(),
+        1,
+        "only the holder's ticket is left"
+    );
+    env.release("h");
+}
+
+#[test]
+fn killed_holder_frees_its_slot() {
+    let mut env = Env::new("slots = 1\nwait_shared_secs = 120\n");
+    let pid = env.spawn_holder("h", &[]);
+    env.wait_started("h");
+    env.spawn_logger("w", &[]);
+    env.wait_stderr("w", "position 1 in the queue");
+    kill(pid, libc::SIGKILL);
+    assert!(env.wait_exit("w").success());
+    // The command of the killed berth still runs, but holds no slot.
+    assert!(!env.logged("end h"));
+    let out = env.output(&["true"]);
+    assert!(out.status.success());
+    assert_eq!(text(&out.stderr), "");
+    env.release("h");
+}
+
+#[test]
+fn killed_waiter_leaves_the_queue() {
+    let mut env = Env::new("slots = 1\nwait_shared_secs = 120\n");
+    env.spawn_holder("h", &[]);
+    env.wait_started("h");
+    let a = env.spawn_logger("a", &[]);
+    env.wait_stderr("a", "position 1 in the queue");
+    env.spawn_logger("b", &[]);
+    env.wait_stderr("b", "position 2 in the queue");
+    kill(a, libc::SIGKILL);
+    env.wait_stderr("b", "position 1 in the queue");
+    env.release("h");
+    assert!(env.wait_exit("b").success());
+    assert!(!env.logged("start a"));
+}
+
+#[test]
+fn daemon_left_behind_by_the_command_holds_no_slot() {
+    let env = Env::new("slots = 1\nwait_shared_secs = 120\n");
+    let script = format!(
+        "({}) </dev/null >/dev/null 2>&1 & echo $! > daemon.pid",
+        gate_loop("gate.daemon")
+    );
+    let out = env.output(&["sh", "-c", &script]);
+    assert!(out.status.success());
+    let daemon = env.read("daemon.pid").trim().to_string();
+    let fds = fs::read_dir(format!("/proc/{daemon}/fd")).expect("the daemon runs");
+    let run = env.path("run");
+    for fd in fds {
+        let target = fs::read_link(fd.unwrap().path()).unwrap_or_default();
+        assert!(!target.starts_with(&run), "the daemon has {target:?} open");
+    }
+    let out = env.output(&["sh", "-c", "echo second"]);
+    assert_eq!(text(&out.stdout), "second\n");
+    assert_eq!(text(&out.stderr), "");
+    env.release("daemon");
+}
+
+fn read_only(path: &Path) {
+    let mode = if path.is_dir() { 0o555 } else { 0o444 };
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// Makes the queue directory read-only, as the Codex sandbox does: files that exist can still
+/// be opened for reading and locked, but nothing can be created or written.
+fn make_runtime_read_only(env: &Env) {
+    for item in fs::read_dir(env.slots_dir()).unwrap() {
+        read_only(&item.unwrap().path());
+    }
+    read_only(&env.slots_dir());
+    read_only(&env.path("run"));
+}
+
+fn running_as_root() -> bool {
+    unsafe { libc::geteuid() == 0 }
+}
+
+#[test]
+fn unusable_runtime_directory_fails_open_for_shared_and_refuses_exclusive() {
+    if running_as_root() {
+        return;
+    }
+    let env = Env::new("slots = 1\n");
+    // The queue's directories read-only, with its files writable and then also read-only (as
+    // in the Codex sandbox, where the lock file still opens read-only and locks), and a runtime
+    // directory that cannot be created.
+    let not_a_directory = env.path("config.toml").join("run");
+    for (round, runtime) in [env.path("run"), env.path("run"), not_a_directory]
+        .into_iter()
+        .enumerate()
+    {
+        if round == 0 {
+            assert!(env.output(&["true"]).status.success());
+            read_only(&env.slots_dir());
+            read_only(&env.path("run"));
+        } else if round == 1 {
+            make_runtime_read_only(&env);
+        }
+        let out = env
+            .berth(&["sh", "-c", "echo ran"])
+            .env("BERTH_RUNTIME_DIR", &runtime)
+            .output()
+            .unwrap();
+        let stderr = text(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        assert_eq!(text(&out.stdout), "ran\n");
+        let lines = stderr_lines(&stderr);
+        assert_eq!(lines.len(), 1, "{stderr}");
+        assert!(lines[0].ends_with("; running without a slot"), "{stderr}");
+        assert_eq!(stderr.lines().count(), 1, "{stderr}");
+
+        let out = env
+            .berth(&["-x", "sh", "-c", "echo ran"])
+            .env("BERTH_RUNTIME_DIR", &runtime)
+            .output()
+            .unwrap();
+        let stderr = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(75), "{stderr}");
+        assert_eq!(text(&out.stdout), "");
+        assert!(
+            stderr.ends_with("; an exclusive command does not run unguarded\n"),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+fn nested_call_is_recognised_in_a_read_only_runtime_directory() {
+    if running_as_root() {
+        return;
+    }
+    let mut env = Env::new("slots = 1\n");
+    let script = format!(
+        r#"echo start o >> log; {}; "$0" sh -c 'echo inner >> log'"#,
+        gate_loop("gate.o")
+    );
+    env.spawn("o", &["sh", "-c", &script, BERTH]);
+    env.wait_started("o");
+    make_runtime_read_only(&env);
+    env.release("o");
+    assert!(env.wait_exit("o").success());
+    assert!(env.logged("inner"));
+    assert_eq!(env.stderr("o"), "");
+}
+
+#[test]
+fn invalid_configuration_fails_open_for_shared_and_refuses_exclusive() {
+    for config in ["slots = \"many\"\n", "slots = 0\n", "no_such_key = 1\n"] {
+        let env = Env::new(config);
+        let out = env.output(&["sh", "-c", "echo ran"]);
+        let stderr = text(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        assert_eq!(text(&out.stdout), "ran\n");
+        assert_eq!(stderr.lines().count(), 1, "{stderr}");
+        assert!(
+            stderr.starts_with("berth: invalid configuration: "),
+            "{stderr}"
+        );
+        let out = env.output(&["-x", "true"]);
+        assert_eq!(out.status.code(), Some(75));
+        assert_eq!(text(&out.stderr).lines().count(), 1);
+    }
+}
+
+#[test]
+fn bypass_runs_directly_without_queue_or_messages() {
+    let mut env = Env::new("slots = 1\nwait_exclusive_secs = 120\n");
+    env.spawn_holder("h", &[]);
+    env.wait_started("h");
+    for args in [
+        &["sh", "-c", "echo ran"][..],
+        &["-x", "sh", "-c", "echo ran"],
+    ] {
+        let out = env.berth(args).env("BERTH_BYPASS", "1").output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(text(&out.stdout), "ran\n");
+        assert_eq!(text(&out.stderr), "");
+    }
+    env.configure("slots = \"broken\"\n");
+    let out = env
+        .berth(&["-x", "true"])
+        .env("BERTH_BYPASS", "1")
+        .env("BERTH_RUNTIME_DIR", env.path("config.toml").join("x"))
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(text(&out.stderr), "");
+    env.release("h");
+}
+
+#[test]
+fn exit_status_and_death_by_signal_pass_through() {
+    let env = Env::new("");
+    for (script, code) in [
+        ("exit 0", 0),
+        ("exit 7", 7),
+        ("exit 255", 255),
+        ("kill -TERM $$", 128 + 15),
+        ("kill -KILL $$", 128 + 9),
+    ] {
+        let out = env.output(&["sh", "-c", script]);
+        assert_eq!(out.status.code(), Some(code), "{script}");
+    }
+    let out = env.output(&["/nonexistent/command"]);
+    assert_eq!(out.status.code(), Some(127));
+    assert!(text(&out.stderr).starts_with("berth: cannot run /nonexistent/command: "));
+}
+
+#[test]
+fn stdin_stdout_stderr_arguments_and_directory_pass_through() {
+    let env = Env::new("");
+    let mut child = env
+        .berth(&["cat"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"hello\nworld\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(text(&out.stdout), "hello\nworld\n");
+
+    let out = env.output(&[
+        "sh",
+        "-c",
+        r#"printf '[%s]' "$@"; echo; pwd; echo oops >&2"#,
+        "sh",
+        "a b",
+        "",
+        "-x",
+        "--",
+    ]);
+    assert!(out.status.success());
+    let here = env.dir.canonicalize().unwrap();
+    assert_eq!(
+        text(&out.stdout),
+        format!("[a b][][-x][--]\n{}\n", here.display())
+    );
+    assert_eq!(text(&out.stderr), "oops\n");
+}
+
+#[test]
+fn signals_sent_to_berth_reach_the_command() {
+    let mut env = Env::new("");
+    let signals = [
+        ("INT", libc::SIGINT),
+        ("TERM", libc::SIGTERM),
+        ("HUP", libc::SIGHUP),
+        ("QUIT", libc::SIGQUIT),
+    ];
+    for (name, signal) in signals {
+        let script = format!(
+            "trap 'echo got {name}; exit 3' {name}; touch ready.{name}; while [ -e alive ]; do sleep 0.1 & wait $!; done"
+        );
+        let pid = env.spawn(name, &["sh", "-c", &script]);
+        let ready = env.path(&format!("ready.{name}"));
+        env.wait_until(&format!("ready.{name}"), || ready.exists());
+        kill(pid, signal);
+        let status = env.wait_exit(name);
+        assert_eq!(status.code(), Some(3), "{name}: {}", env.stderr(name));
+        assert_eq!(env.read(&format!("{name}.out")), format!("got {name}\n"));
+    }
+}
+
+#[test]
+fn signal_while_waiting_ends_berth_and_leaves_no_queue_entry() {
+    let mut env = Env::new("slots = 1\nwait_shared_secs = 120\n");
+    env.spawn_holder("h", &[]);
+    env.wait_started("h");
+    for (name, signal) in [("int", libc::SIGINT), ("term", libc::SIGTERM)] {
+        let pid = env.spawn_logger(name, &[]);
+        env.wait_stderr(name, "position 1 in the queue");
+        assert_eq!(env.ticket_files().len(), 2);
+        kill(pid, signal);
+        let status = env.wait_exit(name);
+        assert_eq!(status.code(), Some(128 + signal), "{status:?}");
+        assert_eq!(status.signal(), None);
+        assert_eq!(env.ticket_files().len(), 1);
+    }
+    env.release("h");
+    assert!(!env.logged("start int"));
+    assert!(!env.logged("start term"));
+}
+
+#[test]
+fn status_shows_slots_holders_and_the_queue() {
+    let mut env = Env::new("slots = 1\nwait_shared_secs = 120\nwait_exclusive_secs = 120\n");
+    let status = |env: &Env| text(&env.output(&["status"]).stdout);
+    assert_eq!(
+        status(&env),
+        "slots: 0 of 1 in use\nrunning: none\nqueue: empty\n"
+    );
+    let h = env.spawn_holder("h", &[]);
+    env.wait_started("h");
+    let w = env.spawn_logger("w", &[]);
+    env.wait_stderr("w", "position 1");
+    let x = env.spawn_holder("x", &["-x"]);
+    env.wait_stderr("w", "position 2");
+    let shown = status(&env);
+    assert!(shown.starts_with("slots: 1 of 1 in use\n"), "{shown}");
+    assert!(shown.contains("exclusive: 1 waiting"), "{shown}");
+    let line = |pid: u32| {
+        shown
+            .lines()
+            .find(|l| l.contains(&format!("pid {pid} ")))
+            .unwrap_or_else(|| panic!("no pid {pid} in {shown}"))
+            .to_string()
+    };
+    assert!(line(h).contains("shared") && line(h).contains("sh -c 'echo start h"));
+    assert!(line(x).trim_start().starts_with("1. ") && line(x).contains("exclusive"));
+    assert!(line(w).trim_start().starts_with("2. ") && line(w).contains("shared"));
+    env.release("h");
+    env.wait_started("x");
+    let shown = status(&env);
+    assert!(
+        shown.starts_with(&format!(
+            "slots: 1, all held by the exclusive command of pid {x}\n"
+        )),
+        "{shown}"
+    );
+    env.release("x");
+    assert!(env.wait_exit("w").success());
+}
