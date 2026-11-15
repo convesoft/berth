@@ -26,7 +26,8 @@ pub fn main(args: &[String]) -> ExitCode {
         eprintln!("berth: configuration ignored, using defaults: {e}");
         config::Config::default()
     });
-    let project = project::of_current_dir(&cfg);
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let project = project::of_dir(&cfg, &cwd);
     let _slot = slots::acquire(&cfg, exclusive);
     let mut command = launch::command(&cfg, &project, rest);
     match command.status() {
