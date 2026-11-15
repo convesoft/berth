@@ -33,15 +33,26 @@ pub struct Config {
     pub project: BTreeMap<String, Project>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Cache {
-    /// Set sccache as the Rust compiler wrapper for the commands berth runs.
+    /// sccache as the Rust compiler wrapper of the commands berth runs, when `sccache` is in
+    /// `PATH`; false turns it off.
     pub sccache: bool,
-    /// Point Nx at one cache directory per project.
-    pub nx: bool,
-    /// Where the caches live; empty = a default under the user's cache directory.
+    /// Size limit of each project's sccache entries, in sccache's syntax ("100G").
+    pub sccache_size: String,
+    /// Where the caches live; empty = `$XDG_CACHE_HOME/berth`, else `~/.cache/berth`.
     pub dir: String,
+}
+
+impl Default for Cache {
+    fn default() -> Self {
+        Cache {
+            sccache: true,
+            sccache_size: "100G".into(),
+            dir: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -55,6 +66,8 @@ pub struct Project {
     pub exclusive: Vec<String>,
     /// Further heavy command patterns of this project.
     pub heavy: Vec<String>,
+    /// Command patterns that are cold-build measurements: the hook adds `--no-cache`.
+    pub no_cache: Vec<String>,
 }
 
 impl Default for Config {

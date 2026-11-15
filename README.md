@@ -18,7 +18,7 @@ mark when the part works, and keep this file true to what the code does.
 
 ## Running a command
 
-`berth [-x|--exclusive] [--] <command> [args...]`
+`berth [-x|--exclusive] [--no-cache] [--] <command> [args...]`
 
 - The command runs unchanged: same arguments, working directory, stdin, stdout and stderr, and
   `berth` exits with the command's exit status (128 + signal number if a signal killed it).
@@ -113,31 +113,79 @@ value returns to systemd's default.
 A command that leaves processes behind (a daemon it started) leaves them in its scope, which stays
 until they exit. Like the command, they are no longer in the agent's own scope.
 
-### Caches *(planned)*
+### Caches
 
-`berth` sets cache environment for the command it runs, never in global configuration:
-`sccache` as the Rust compiler wrapper, set up so that worktrees of one project hit each other's
-entries, and one Nx cache directory per project.
+`berth` sets cache environment for the command it runs, never in global configuration. Only a
+top-level command gets it: a nested `berth` inherits what the outer one set, and `BERTH_BYPASS=1`
+sets nothing. `--no-cache` takes the caches away in every case.
 
-`berth --no-cache <command>`, or `BERTH_NO_CACHE=1` in the environment, runs the command without
-any build cache: no sccache wrapper, and Nx told to skip its cache. The command is still queued
-and still runs in its project scope. Nothing is read from or written to the caches. A project's
-`no_cache` patterns make the hook add the flag for commands that are known cold-build
+**Rust.** Where `sccache` is in `PATH` (and `[cache].sccache` is not false), the command gets
+`RUSTC_WRAPPER=<runtime dir>/sccache/<project>/berth-rustc`, a link to `berth` itself, and no
+other variable. The value is the same in every worktree of the project and in every run, and the
+link reads its settings from beside itself, so a command that filters the environment (nx-rust's
+test harness drops every `NX_` variable and a few others before it runs cargo in a fixture
+workspace) keeps a working cache as long as `RUSTC_WRAPPER` survives. Some project scripts
+fingerprint the environment (mara's `scripts/verify.sh` hashes `RUST*`): such a fingerprint changes
+once, when `berth` first sets the wrapper, and differs between runs with and without `--no-cache`.
+
+- Each project has its own sccache server, with its socket (`<runtime dir>/sccache/<project>/sock`)
+  and its entries (`<cache dir>/sccache/<project>`, at most `[cache].sccache_size`, default
+  `100G`). The cache directory is `[cache].dir`, else `$XDG_CACHE_HOME/berth`, else
+  `~/.cache/berth`.
+- sccache runs in client-side mode: rustc is a child of the sccache process that cargo starts, so
+  the compiler runs in the command's own scope, under the project slice's CPU weight and memory
+  ceiling (and T3 Code's ceilings). The server only stores and serves entries. `berth`, or the
+  wrapper when the server has gone away, starts it from inside a scope of the project, so it lives
+  in the project's slice too. It ends after 30 minutes without a compile, holds no slot, and
+  `berth` does not wait for it.
+- Worktrees of a project hit each other's entries for dependencies: a registry or git crate
+  compiles in its own source directory with the same arguments, wherever the worktree is. They do
+  not hit for the project's own workspace crates, nor for a dependency whose key takes a path in
+  the worktree (a crate that includes generated code from its build script's `OUT_DIR`) and the
+  crates built on it: sccache 0.18 hashes rustc's working directory, which cargo sets to the
+  workspace root for workspace crates, and the `CARGO_*` variables and the variables a crate
+  reads, verbatim. `SCCACHE_BASEDIRS` does not change that (sccache 0.18 applies it to C and C++
+  only), so `berth` does not set it. For the same reason a `CARGO_*` variable whose value differs
+  between worktrees, such as `CARGO_TARGET_DIR=$PWD/target`, stops all sharing between them.
+- Failing open: without `sccache`, or with `[cache].sccache = false`, nothing is set (and a
+  wrapper of `berth`'s inherited from another command is removed). When the server cannot be
+  started or reached (Codex's sandbox blocks local sockets), `berth` says so in one line
+  (`berth: running without sccache: <reason>`) and runs the command without the wrapper. The
+  wrapper runs rustc itself, silently, whenever sccache cannot be used: no settings, no server,
+  `CARGO_INCREMENTAL=1` (which sccache refuses), or `BERTH_NO_CACHE=1`. A `RUSTC_WRAPPER` that the
+  caller or `[env]` set to a program other than `berth`'s link stays as it is.
+
+**Nx.** `berth` sets nothing for Nx. Nx 24.0.6, where neither `nx.json` nor the environment names
+a cache directory, keeps one cache and one task database for all checkouts of a workspace, in
+`~/.nx/<workspace id>/`, the id taken from the git remote or else the first commit, so worktrees of
+a project already hit each other's entries. `NX_CACHE_DIRECTORY` would make that worse: it turns
+the sharing off and puts the task database back into each worktree's `.nx/workspace-data`, and Nx
+uses only entries that its task database knows.
+
+**`--no-cache`.** `berth --no-cache <command>`, or `BERTH_NO_CACHE=1` in the environment, runs the
+command without any build cache: it sets `BERTH_NO_CACHE=1` and `NX_SKIP_NX_CACHE=true` (Nx then
+neither reads nor writes its cache, in nested runs too) and removes a `RUSTC_WRAPPER` that caches
+(`berth`'s or sccache). The command is still queued and still runs in its project scope. Nothing
+is read from or written to the caches. A nested `berth --no-cache`, below an outer `berth` that set
+up caches, does the same. A process that drops the `NX_` variables gives the Nx runs it starts
+their own caches, as nx-rust's test harness does for its fixture workspaces, which start empty. A
+project's `no_cache` patterns make the hook add the flag for commands that are known cold-build
 measurements. Cargo's own `target` directory is not touched: a clean build is `cargo clean` plus
 `--no-cache`.
 
 ### Failure behaviour
 
-`berth` fails open. If it cannot reach systemd, start a cache or read its configuration, it says
-so on stderr and runs the command directly. If the runtime directory cannot be created or written,
-or a lock cannot be taken, it says so in one line and runs the command without a slot. When the
-user manager cannot be reached, refuses the scope or does not answer within 5 seconds, that is one
-line (`berth: running without a systemd scope: <reason>`) before the command runs, once, outside a
-scope, with its own exit status. A slice limit that is not a size, or that systemd refuses, is
-reported in one line and the command runs in its scope anyway. `BERTH_BYPASS=1` makes it run the
-command directly without queueing, scope or cache environment, and without a message. The one
-exception is a measurement, which exits with status 75 rather than run unguarded; only
-`BERTH_BYPASS=1` runs it anyway.
+`berth` fails open. If it cannot reach systemd or read its configuration, it says so on stderr
+and runs the command directly; if it cannot start a cache, it says so in one line and runs the
+command without it. If the runtime directory cannot be created or written, or a lock cannot be
+taken, it says so in one line (and no more about the cache, whose socket lives there too) and runs
+the command without a slot. When the user manager cannot be reached, refuses the scope or does
+not answer within 5 seconds, that is one line (`berth: running without a systemd scope: <reason>`)
+before the command runs, once, outside a scope, with its own exit status. A slice limit that is
+not a size, or that systemd refuses, is reported in one line and the command runs in its scope
+anyway. `BERTH_BYPASS=1` makes it run the command directly without queueing, scope or cache
+environment, and without a message. The one exception is a measurement, which exits with status
+75 rather than run unguarded; only `BERTH_BYPASS=1` runs it anyway.
 
 ## Hook
 
@@ -386,9 +434,9 @@ light = []                  # command patterns that are never heavy; they win ov
 CARGO_BUILD_JOBS = "8"
 
 [cache]
-sccache = false
-nx = false
-dir = ""
+sccache = true              # sccache as the Rust compiler wrapper, where it is in PATH
+sccache_size = "100G"       # limit of each project's sccache entries
+dir = ""                    # "" = $XDG_CACHE_HOME/berth, else ~/.cache/berth
 
 [project.default]           # applies to projects without their own table
 cpu_weight = 100
@@ -398,6 +446,7 @@ paths = ["/home/me/src/mara"]            # main repositories, when the directory
 memory_high = "6G"
 exclusive = ["cargo test --release"]     # measurements of this project: they run alone
 heavy = ["scripts/verify.sh"]            # further heavy patterns of this project
+no_cache = ["scripts/cold-build.sh"]     # cold-build measurements: the hook adds --no-cache
 ```
 
 ## Environment
@@ -406,6 +455,7 @@ heavy = ["scripts/verify.sh"]            # further heavy patterns of this projec
 | --- | --- |
 | `BERTH_BYPASS` | `1`: run the command directly |
 | `BERTH_CONFIG` | path of the configuration file |
+| `BERTH_NO_CACHE` | `1`: run without build caches, as `--no-cache` does; set by `berth` for a command run with `--no-cache` |
 | `BERTH_SLOT` | set by `berth` for the command it runs: its slot, which a nested `berth` inherits while it is held |
 | `BERTH_RUNTIME_DIR` | directory of lock files, queue and sockets; default `$XDG_RUNTIME_DIR/berth` |
 
