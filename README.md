@@ -50,15 +50,33 @@ starting, waits until the running ones have finished, and then runs alone.
 - A measurement never runs unguarded: after `wait_exclusive_secs` it exits with status **75** and
   the message `berth: machine busy, retry later`.
 
-### cgroups *(planned)*
+### cgroups
 
-Each heavy command runs in a systemd user scope (`systemd-run --user --scope`) inside the slice
-`<slice>-<project>.slice`, a child of `<slice>.slice` (default `berth.slice`). The project is the
-git repository the command runs in; a worktree maps to its main repository; outside a repository
-the project is `misc`. Each project slice has a CPU weight and a soft memory ceiling
-(`MemoryHigh`), and the parent slice has memory ceilings for all heavy work together. Weights
-matter only under contention: a project that is alone gets every core. There is no per-command CPU
-cap.
+Each heavy command runs in a transient systemd user scope (the kind `systemd-run --user --scope`
+makes, named `berth-<pid>-<time>.scope`) inside the slice `<slice>-<project>.slice`, a child of
+`<slice>.slice` (default `berth.slice`). `berth` asks the user manager over its private socket
+(`$XDG_RUNTIME_DIR/systemd/private`) to move `berth` itself into the new scope, waits until it is
+there, and then starts the command, which stays a child of `berth` in the caller's process group
+and session. `systemd-run` is not needed.
+
+The project is the git repository the command runs in; a worktree maps to its main repository.
+A `[project.<name>]` table whose `paths` list the main repository names the project; otherwise it
+is the main repository's directory name (a bare `x.git` gives `x`); outside a repository it is
+`misc`. A dash separates levels in slice names, so the project is escaped in the slice name as
+`systemd-escape` does: `nx-rust` runs in `berth-nx\x2drust.slice`. Configuration keys stay plain:
+`[project.nx-rust]`.
+
+Each project slice has a CPU weight (`cpu_weight` of its table, else of `[project.default]`,
+else 100) and a soft memory ceiling (`memory_high`, found the same way; none if unset). The parent
+slice has the ceilings `memory_high` and `memory_max` for all heavy work together. Weights matter
+only under contention: a project that is alone gets every core. There is no per-command CPU cap.
+`berth` sets these values at run time, as `systemctl set-property --runtime` does (they last
+until the user manager restarts), and only when the slices' cgroup files show other values: a
+changed configuration takes effect on the next command, and a removed value returns to systemd's
+default.
+
+A command that leaves processes behind (a daemon it started) leaves them in its scope, which stays
+until they exit. Like the command, they are no longer in the agent's own scope.
 
 ### Caches *(planned)*
 
@@ -76,7 +94,11 @@ measurements. Cargo's own `target` directory is not touched: a clean build is `c
 ### Failure behaviour
 
 `berth` fails open. If it cannot take a lock, reach systemd, start a cache or read its
-configuration, it says so on stderr and runs the command directly. `BERTH_BYPASS=1` makes it run
+configuration, it says so on stderr and runs the command directly. When the user manager cannot
+be reached, refuses the scope or does not answer within 5 seconds, that is one line
+(`berth: running without a systemd scope: <reason>`) before the command runs, once, outside a
+scope, with its own exit status. A slice limit that is not a size, or that systemd refuses, is
+reported in one line and the command runs in its scope anyway. `BERTH_BYPASS=1` makes it run
 the command directly without queueing, scope or cache environment. The one exception is a
 measurement, which exits with status 75 rather than run unguarded.
 
