@@ -107,16 +107,27 @@ const EXPLANATION: &str = "Heavy commands (builds, tests, linters, type checkers
 machine-wide by `berth`, because several coding agents share this machine. Waiting in the queue \
 counts against the command's timeout, so heavy commands need a generous timeout. Measurements run \
 alone (`berth --exclusive`), which is why they may wait longer. Exit status 75 with `berth: machine \
-busy, retry later` means a measurement could not get the machine to itself: the right response is \
-to wait, then run the same command again with the prefix, not to drop the prefix. `BERTH_BYPASS=1` \
-skips the queue, but using it is the user's decision.";
+busy, retry later` means a measurement could not get the machine to itself: wait, then run the same \
+command again with the prefix; do not drop the prefix. `berth --no-cache <command>` (or \
+`BERTH_NO_CACHE=1`) runs a command without build caches, for when a build must really compile \
+everything. `BERTH_BYPASS=1` skips the queue, but using it is the user's decision.";
 
 const TIME_NOTE: &str = " `time` now also counts the wait in the queue.";
 
 /// What the agent learns: the explanation on the first rewritten or refused command of a
-/// session, one line afterwards.
+/// session, one line afterwards. Both say which flags the hook added.
 fn context(decision: &Decision, first: bool) -> String {
     let (lead, line) = match decision {
+        Decision::Rewrite {
+            exclusive: true,
+            no_cache: true,
+            ..
+        } => (
+            "A hook put `berth --exclusive --no-cache` in front of this command: the project's \
+             configuration marks it as a cold-build timing measurement.",
+            "berth: `--exclusive --no-cache` added; this measurement runs without build caches \
+             once it can run alone (exit status 75: wait, then run it again unchanged).",
+        ),
         Decision::Rewrite {
             exclusive: true, ..
         } => (
@@ -124,6 +135,12 @@ fn context(decision: &Decision, first: bool) -> String {
              marks it as a timing measurement.",
             "berth: `--exclusive` added; this measurement waits until it can run alone (exit status \
              75: wait, then run it again unchanged).",
+        ),
+        Decision::Rewrite { no_cache: true, .. } => (
+            "A hook put `berth --no-cache` in front of this command: the project's configuration \
+             marks it as a cold-build measurement.",
+            "berth: `--no-cache` added; this cold-build measurement runs without build caches \
+             after waiting for a machine-wide slot.",
         ),
         Decision::Rewrite { .. } => (
             "A hook put `berth` in front of the heavy part of this command.",

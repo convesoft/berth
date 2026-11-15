@@ -2,7 +2,7 @@
 //! front of each heavy simple command, or refuse it and show the prefixed form.
 
 use super::pattern::Pattern;
-use super::rules::{self, Chain, Class, Runner};
+use super::rules::{self, Chain, Class, Flags, Runner};
 use super::shell::{self, Construct, Place, Script, Simple, Word};
 use crate::config::Config;
 use std::cell::RefCell;
@@ -22,6 +22,7 @@ pub struct Patterns {
 struct ProjectPatterns {
     heavy: Vec<Pattern>,
     exclusive: Vec<Pattern>,
+    no_cache: Vec<Pattern>,
 }
 
 fn compile(list: &[String]) -> Vec<Pattern> {
@@ -37,6 +38,7 @@ impl Patterns {
                 let patterns = ProjectPatterns {
                     heavy: compile(&p.heavy),
                     exclusive: compile(&p.exclusive),
+                    no_cache: compile(&p.no_cache),
                 };
                 (name.clone(), patterns)
             })
@@ -46,7 +48,7 @@ impl Patterns {
             heavy: compile(&cfg.heavy),
             per_project: projects
                 .values()
-                .any(|p| !p.heavy.is_empty() || !p.exclusive.is_empty()),
+                .any(|p| !p.heavy.is_empty() || !p.exclusive.is_empty() || !p.no_cache.is_empty()),
             projects,
         }
     }
@@ -77,7 +79,10 @@ pub enum Decision {
     Pass,
     Rewrite {
         command: String,
+        /// The hook added `--exclusive` somewhere.
         exclusive: bool,
+        /// The hook added `--no-cache` somewhere.
+        no_cache: bool,
         /// A rewritten command is under the `time` keyword, which now also times the wait.
         time: bool,
     },
@@ -144,7 +149,8 @@ pub fn analyze(cx: &Context, command: &str) -> Decision {
     }
     Decision::Rewrite {
         command: apply(command, &plan.edits),
-        exclusive: plan.exclusive,
+        exclusive: plan.flags.exclusive,
+        no_cache: plan.flags.no_cache,
         time: plan.time,
     }
 }
@@ -154,39 +160,48 @@ const MAX_DEPTH: usize = 8;
 
 enum Verdict {
     Pass,
-    /// Insert the prefix at this byte offset.
+    /// Insert the prefix with these flags.
     Heavy {
-        at: usize,
-        exclusive: bool,
+        at: Insert,
+        flags: Flags,
     },
-    /// An existing prefix needs `--exclusive` after the word that ends here.
+    /// An existing prefix lacks these flags; they go after the word that ends at `at`.
     Upgrade {
         at: usize,
+        flags: Flags,
     },
     /// A heavy command in the arguments of `xargs` and the like; `at` is where the prefix goes in
     /// front of that program, if it is a program.
     Runs {
-        at: Option<usize>,
+        at: Option<Insert>,
         runner: Runner,
-        exclusive: bool,
+        flags: Flags,
     },
+}
+
+/// Where the prefix goes.
+#[derive(Clone, Copy)]
+struct Insert {
+    offset: usize,
+    /// The word there is named like a `berth` subcommand, so the prefix ends with `--`.
+    dashdash: bool,
 }
 
 enum Kind {
     Cheap,
-    Heavy { exclusive: bool },
-    Runs { runner: Runner, exclusive: bool },
+    Heavy { flags: Flags },
+    Runs { runner: Runner, flags: Flags },
 }
 
 #[derive(Default, Clone, Copy)]
 struct Found {
     heavy: bool,
-    exclusive: bool,
+    flags: Flags,
 }
 
 /// A heavy program seen in words that the parser could not read.
 struct Crude {
-    exclusive: bool,
+    flags: Flags,
     words: Vec<String>,
 }
 
@@ -200,44 +215,40 @@ enum Why {
 struct Plan {
     edits: Vec<(usize, String)>,
     why: Vec<Why>,
-    exclusive: bool,
+    flags: Flags,
     time: bool,
     /// The edits cannot show the fix (`eval`).
     no_example: bool,
     crude: Option<Crude>,
 }
 
-fn prefix_text(prefix: &str, exclusive: bool) -> String {
-    if exclusive {
-        format!("{prefix} --exclusive ")
-    } else {
-        format!("{prefix} ")
-    }
+fn prefix_text(prefix: &str, flags: Flags, dashdash: bool) -> String {
+    let dashdash = if dashdash { " --" } else { "" };
+    format!("{prefix}{}{dashdash} ", flags.text())
 }
 
 impl Plan {
     fn add(&mut self, prefix: &str, verdict: Verdict, place: Place, time: bool) {
         match verdict {
             Verdict::Pass => return,
-            Verdict::Heavy { at, exclusive } => {
-                self.edits.push((at, prefix_text(prefix, exclusive)));
-                self.exclusive |= exclusive;
+            Verdict::Heavy { at, flags } => {
+                self.edits
+                    .push((at.offset, prefix_text(prefix, flags, at.dashdash)));
+                self.flags |= flags;
                 self.time |= time;
             }
-            Verdict::Upgrade { at } => {
-                self.edits.push((at, " --exclusive".into()));
-                self.exclusive = true;
+            Verdict::Upgrade { at, flags } => {
+                self.edits.push((at, flags.text().into()));
+                self.flags |= flags;
             }
-            Verdict::Runs {
-                at,
-                runner,
-                exclusive,
-            } => {
+            Verdict::Runs { at, runner, flags } => {
                 match at {
-                    Some(at) => self.edits.push((at, prefix_text(prefix, exclusive))),
+                    Some(at) => self
+                        .edits
+                        .push((at.offset, prefix_text(prefix, flags, at.dashdash))),
                     None => self.no_example = true,
                 }
-                self.exclusive |= exclusive;
+                self.flags |= flags;
                 self.why.push(Why::Runner(runner));
                 return;
             }
@@ -312,35 +323,51 @@ impl Analyzer<'_> {
             return Verdict::Pass;
         }
         if let Some(berth) = chain.berth {
-            if berth.exclusive {
+            if berth.flags.exclusive && berth.flags.no_cache {
                 return Verdict::Pass;
             }
             let below = words.get(berth.below..).unwrap_or(&[]);
             let inner = rules::chain(below, self_path);
-            return match self.classify(below, &inner, false, dir, depth) {
-                Kind::Heavy { exclusive: true }
-                | Kind::Runs {
-                    exclusive: true, ..
-                } => Verdict::Upgrade {
-                    at: words[berth.word].end,
-                },
-                _ => Verdict::Pass,
+            let wanted = match self.classify(below, &inner, false, dir, depth) {
+                Kind::Cheap => Flags::default(),
+                Kind::Heavy { flags } | Kind::Runs { flags, .. } => flags,
+            };
+            let missing = wanted.without(berth.flags);
+            return if missing.any() {
+                Verdict::Upgrade {
+                    at: words[berth.last].end,
+                    flags: missing,
+                }
+            } else {
+                Verdict::Pass
             };
         }
-        let at = words[chain.insert].start;
+        let word = &words[chain.insert];
+        let at = Insert {
+            offset: word.start,
+            dashdash: rules::is_subcommand(&word.text),
+        };
+        let given = Flags {
+            exclusive: false,
+            no_cache: chain.no_cache,
+        };
         match self.classify(words, &chain, timed, dir, depth) {
             Kind::Cheap => Verdict::Pass,
-            Kind::Heavy { exclusive } => Verdict::Heavy { at, exclusive },
-            Kind::Runs { runner, exclusive } => Verdict::Runs {
+            Kind::Heavy { flags } => Verdict::Heavy {
+                at,
+                flags: flags.without(given),
+            },
+            Kind::Runs { runner, flags } => Verdict::Runs {
                 at: (runner != Runner::Eval).then_some(at),
                 runner,
-                exclusive,
+                flags: flags.without(given),
             },
         }
     }
 
-    /// Help and version requests and `light` first, then the project's `exclusive`, then
-    /// `heavy`, then the built-in list, then what a wrapper runs as a script or command.
+    /// Help and version requests and `light` first, then the project's `exclusive` and
+    /// `no_cache`, then `heavy`, then the built-in list, then what a wrapper runs as a script or
+    /// command.
     fn classify(
         &self,
         words: &[Word],
@@ -375,9 +402,12 @@ impl Analyzer<'_> {
             return Kind::Cheap;
         }
         let project = self.project(dir);
-        let mut exclusive = project.is_some_and(|p| at(&p.exclusive));
+        let mut flags = Flags {
+            exclusive: project.is_some_and(|p| at(&p.exclusive)),
+            no_cache: project.is_some_and(|p| at(&p.no_cache)),
+        };
         let mut heavy =
-            exclusive || at(&self.cx.patterns.heavy) || project.is_some_and(|p| at(&p.heavy));
+            flags.any() || at(&self.cx.patterns.heavy) || project.is_some_and(|p| at(&p.heavy));
         if !heavy {
             let classes: Vec<Class> = chain
                 .positions
@@ -390,7 +420,7 @@ impl Analyzer<'_> {
             for script in &chain.scripts {
                 let found = self.scan(script, dir, depth + 1);
                 heavy |= found.heavy;
-                exclusive |= found.exclusive;
+                flags |= found.flags;
             }
             if let Some(runs) = chain.runs {
                 let inner = words.get(runs.start..runs.end).unwrap_or(&[]);
@@ -404,13 +434,13 @@ impl Analyzer<'_> {
                 if found.heavy {
                     return Kind::Runs {
                         runner: runs.runner,
-                        exclusive: found.exclusive,
+                        flags: found.flags,
                     };
                 }
             }
         }
         if heavy {
-            Kind::Heavy { exclusive }
+            Kind::Heavy { flags }
         } else {
             Kind::Cheap
         }
@@ -419,14 +449,9 @@ impl Analyzer<'_> {
     fn found(&self, verdict: Verdict) -> Found {
         match verdict {
             Verdict::Pass => Found::default(),
-            Verdict::Heavy { exclusive, .. } | Verdict::Runs { exclusive, .. } => Found {
-                heavy: true,
-                exclusive,
-            },
-            Verdict::Upgrade { .. } => Found {
-                heavy: true,
-                exclusive: true,
-            },
+            Verdict::Heavy { flags, .. }
+            | Verdict::Runs { flags, .. }
+            | Verdict::Upgrade { flags, .. } => Found { heavy: true, flags },
         }
     }
 
@@ -438,7 +463,7 @@ impl Analyzer<'_> {
                 .crude(text, dir)
                 .map_or_else(Found::default, |c| Found {
                     heavy: true,
-                    exclusive: c.exclusive,
+                    flags: c.flags,
                 }),
         }
     }
@@ -447,7 +472,7 @@ impl Analyzer<'_> {
         let mut all = Found::default();
         let mut merge = |found: Found| {
             all.heavy |= found.heavy;
-            all.exclusive |= found.exclusive;
+            all.flags |= found.flags;
         };
         for s in &script.simples {
             let dir = self.resolve(dir, &s.dir);
@@ -504,22 +529,26 @@ impl Analyzer<'_> {
             if any(&self.cx.patterns.light) || rules::asks_for_help(&words[1..]) {
                 return None;
             }
-            let exclusive = project.is_some_and(|p| any(&p.exclusive));
-            let heavy = exclusive
+            let flags = Flags {
+                exclusive: project.is_some_and(|p| any(&p.exclusive)),
+                no_cache: project.is_some_and(|p| any(&p.no_cache)),
+            };
+            let heavy = flags.any()
                 || any(&self.cx.patterns.heavy)
                 || project.is_some_and(|p| any(&p.heavy))
                 || rules::builtin(words) == Class::Heavy;
             heavy.then(|| Crude {
-                exclusive,
+                flags,
                 words: words.iter().take(2).map(|w| w.to_string()).collect(),
             })
         })
     }
 
     fn example(&self, crude: &Crude) -> String {
+        let dashdash = crude.words.first().is_some_and(|w| rules::is_subcommand(w));
         format!(
             "{}{} …",
-            prefix_text(&self.cx.prefix, crude.exclusive),
+            prefix_text(&self.cx.prefix, crude.flags, dashdash),
             crude.words.join(" ")
         )
     }

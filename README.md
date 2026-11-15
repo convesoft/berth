@@ -228,6 +228,10 @@ hook decides whether it starts something heavy ("What is heavy" below). Then:
   `./node_modules/.bin/nx` count. The parser follows bash quoting, escapes, comments, line
   continuations, newline-separated scripts, redirections, here-documents, `[[ ]]`, `(( ))` and
   the leading `cd` commands of a list.
+
+  A heavy program named like a `berth` subcommand (`hook`, `status`, `install`, `uninstall`)
+  gets `berth -- <program>`, with any flags in front of the `--` (`status` becomes
+  `berth -- status`), since `berth status` would run the subcommand.
 - **Refuse.** Where inserting the prefix is not safe, the hook denies the call, and the reason
   tells the agent to run the command again with `berth` in front of the heavy program, with the
   agent's own command rewritten as the example. That is the case when the heavy command sits in a
@@ -237,15 +241,25 @@ hook decides whether it starts something heavy ("What is heavy" below). Then:
   show a heavy program. A line that cannot be read and shows no heavy program passes.
 - **Pass.** Anything else is left alone, without output: cheap commands, other tools than the
   shell tool, a heavy command that already has `berth` in front of it or of a wrapper
-  (`timeout 600 berth cargo test`, `berth bash -c '…'`, also inside a loop), and a command with
+  (`timeout 600 berth cargo test`, `berth bash -c '…'`, `berth -- status`, also inside a loop)
+  and every flag it needs, `berth`'s own subcommands (`berth status`), and a command with
   `BERTH_BYPASS=1` assigned (`BERTH_BYPASS=1 cargo test`, `env BERTH_BYPASS=1 …`). Rewriting is
   idempotent.
 
-**Measurements.** A heavy command that matches an `exclusive` pattern of its project gets
-`berth --exclusive`, and an existing `berth` without it gets `--exclusive` added. The project is
-the project of the event's working directory, or of the directory that `cd` commands earlier in
-the same list lead to (`cd ../mara && cargo test --release`). `examples/config.toml` holds the
-measurement rules of this machine's projects.
+**Measurements and cold builds.** A heavy command that matches an `exclusive` pattern of its
+project gets `berth --exclusive`; one that matches a `no_cache` pattern, a cold-build measurement,
+gets `berth --no-cache`; one that matches both gets both (`berth --exclusive --no-cache cargo build
+--release`). An existing `berth` gets the flags it lacks, after the ones it has: `berth cargo
+build` becomes `berth --no-cache cargo build`, and `berth --no-cache cargo test --release` becomes
+`berth --no-cache --exclusive cargo test --release`. A flag it has (`-x` or `--exclusive`,
+`--no-cache`) is not added again, and `BERTH_NO_CACHE=1` in the environment of `berth` counts as
+`--no-cache`: `BERTH_NO_CACHE=1 cargo build` becomes `BERTH_NO_CACHE=1 berth cargo build`, and `env
+BERTH_NO_CACHE=1 berth cargo build` passes. In `env BERTH_NO_CACHE=1 cargo build` the prefix goes
+in front of `env` and would not see the variable, so it gets `--no-cache`. The project is the
+project of the event's working directory, or of the directory that `cd` commands earlier in the
+same list lead to (`cd ../mara && cargo test --release`), and its patterns are those of its
+`[project.<name>]` table, else of `[project.default]`. `examples/config.toml` holds the measurement
+rules of this machine's projects.
 
 **The prefix** is `berth` when the `berth` found on `PATH` is the running executable, else the
 absolute path of the running executable, so that the rewritten command works where `berth` is not
@@ -255,9 +269,12 @@ installed. Both forms count as an existing prefix.
 refused command of a session carries a short explanation: heavy commands are queued machine-wide
 and the prefix was added for that; the wait counts against the command's timeout; exit status 75
 with `berth: machine busy, retry later` means wait and run the same command again, prefix
-included; measurements run alone and may wait longer; `BERTH_BYPASS=1` is the user's decision.
-Later commands carry one line. An empty file per session in `<runtime dir>/hook-sessions`
-remembers the session; when that fails, every answer carries the explanation.
+included; measurements run alone and may wait longer; `berth --no-cache <command>` (or
+`BERTH_NO_CACHE=1`) runs a command without build caches, for when a build must really compile
+everything; `BERTH_BYPASS=1` is the user's decision. Later commands carry one line. The first
+sentence, or the one line, says so when the hook added `--exclusive` or `--no-cache`. An empty file
+per session in `<runtime dir>/hook-sessions` remembers the session; when that fails, every answer
+carries the explanation.
 
 **Never in the way.** The hook starts no process and answers in well under a millisecond of its
 own work. On any internal error (bad JSON, another tool, a command that is not a string, an
@@ -271,7 +288,8 @@ Configuration comes first, then the built-in list:
 
 1. A command that only asks for help or the version (`--help`, `-h`, `--version`, `-V` before
    any `--`) is not heavy, nor one that matches a `light` pattern.
-2. One that matches an `exclusive` pattern of its project is heavy, and a measurement.
+2. One that matches an `exclusive` or `no_cache` pattern of its project is heavy, and gets the
+   flag: it is a measurement, a cold-build measurement, or both.
 3. One that matches a `heavy` pattern, top-level or of its project, is heavy.
 4. The built-in list, matched at the program and at each program a wrapper starts:
    - Cargo (and `cross`): `build`, `check`, `test`, `run`, `bench`, `doc` (and the aliases `b`,
@@ -298,8 +316,8 @@ Configuration comes first, then the built-in list:
 
 ### Command patterns
 
-`heavy`, `light` and `exclusive` hold command patterns. A pattern is a list of words separated by
-spaces:
+`heavy`, `light`, `exclusive` and `no_cache` hold command patterns. A pattern is a list of words
+separated by spaces:
 
 - The first word matches the program: its file name (`cargo` matches `~/.cargo/bin/cargo`), or,
   when the word holds a `/`, its path or a trailing part of the path that starts after a `/`

@@ -8,14 +8,16 @@ use std::path::{Path, PathBuf};
 
 const CONFIG: &str = r#"
 light = ["scripts/verify.sh check"]
-heavy = ["tools/build-all"]
+heavy = ["tools/build-all", "status"]
 
 [project.default]
 exclusive = ["hyperfine", "cargo bench"]
+no_cache = ["scripts/cold-build.sh"]
 
 [project.mara]
-exclusive = ["cargo test --release", "cargo nextest run --release", "time cargo affected"]
+exclusive = ["cargo test --release", "cargo nextest run --release", "time cargo affected", "cargo build --release"]
 heavy = ["scripts/verify.sh"]
+no_cache = ["cargo build", "scripts/cold-build.sh", "uninstall"]
 "#;
 
 const MARA: &str = "/src/mara";
@@ -181,6 +183,59 @@ const TABLE: &[(&str, &str, Expect)] = &[
     (APP, "hyperfine --version || true", Pass),
     (MARA, "cargo test --release --help", Pass),
     (MARA, "cargo test --release -- --help", Rewrite("berth --exclusive cargo test --release -- --help")),
+    // Cold builds: `no_cache` patterns of the project, alone and together with `exclusive`.
+    (MARA, "cargo build", Rewrite("berth --no-cache cargo build")),
+    (MARA, "cargo build --release", Rewrite("berth --exclusive --no-cache cargo build --release")),
+    (MARA, "timeout 900 cargo build -p mara", Rewrite("berth --no-cache timeout 900 cargo build -p mara")),
+    (MARA, "time cargo build", Rewrite("time berth --no-cache cargo build")),
+    (MARA, "bash -c 'cargo build'", Rewrite("berth --no-cache bash -c 'cargo build'")),
+    (MARA, "scripts/cold-build.sh", Rewrite("berth --no-cache scripts/cold-build.sh")),
+    (MARA, "scripts/cold-build.sh --help", Pass),
+    (MARA, "cargo build --help", Pass),
+    (APP, "./scripts/cold-build.sh --all", Rewrite("berth --no-cache ./scripts/cold-build.sh --all")),
+    (APP, "cargo build --release", Rewrite("berth cargo build --release")),
+    (APP, "cd /src/mara && cargo build", Rewrite("cd /src/mara && berth --no-cache cargo build")),
+    // An existing prefix gets the flags it lacks, after the ones it has.
+    (MARA, "berth cargo build", Rewrite("berth --no-cache cargo build")),
+    (MARA, "berth cargo build --release", Rewrite("berth --exclusive --no-cache cargo build --release")),
+    (MARA, "berth --exclusive cargo build --release", Rewrite("berth --exclusive --no-cache cargo build --release")),
+    (MARA, "berth -x cargo build --release", Rewrite("berth -x --no-cache cargo build --release")),
+    (MARA, "berth --no-cache cargo test --release", Rewrite("berth --no-cache --exclusive cargo test --release")),
+    (MARA, "berth --no-cache cargo build --release", Rewrite("berth --no-cache --exclusive cargo build --release")),
+    (MARA, "berth -- cargo build", Rewrite("berth --no-cache -- cargo build")),
+    (MARA, "timeout 5 berth cargo build", Rewrite("timeout 5 berth --no-cache cargo build")),
+    (MARA, "/opt/berth/bin/berth cargo build", Rewrite("/opt/berth/bin/berth --no-cache cargo build")),
+    (MARA, "berth --no-cache cargo build", Pass),
+    (MARA, "berth --no-cache -x cargo build --release", Pass),
+    (MARA, "berth -x --no-cache -- cargo build --release", Pass),
+    (MARA, "berth --no-cache cargo test --workspace", Pass),
+    (APP, "berth --no-cache cargo test", Pass),
+    // `BERTH_NO_CACHE=1` where `berth` sees it counts as `--no-cache`.
+    (MARA, "BERTH_NO_CACHE=1 cargo build", Rewrite("BERTH_NO_CACHE=1 berth cargo build")),
+    (MARA, "BERTH_NO_CACHE=1 cargo build --release", Rewrite("BERTH_NO_CACHE=1 berth --exclusive cargo build --release")),
+    (MARA, "BERTH_NO_CACHE=1 berth cargo build", Pass),
+    (MARA, "env BERTH_NO_CACHE=1 berth cargo build", Pass),
+    (MARA, "env BERTH_NO_CACHE=1 cargo build", Rewrite("berth --no-cache env BERTH_NO_CACHE=1 cargo build")),
+    (MARA, "BERTH_NO_CACHE=0 cargo build", Rewrite("BERTH_NO_CACHE=0 berth --no-cache cargo build")),
+    // Refusals show the flags in the example.
+    (MARA, "for i in 1 2; do berth cargo build --release; done", Refuse("for i in 1 2; do berth --exclusive --no-cache cargo build --release; done")),
+    (MARA, "echo \"$(cargo build 2>&1)\"", Refuse("echo \"$(berth --no-cache cargo build 2>&1)\"")),
+    (MARA, "cargo build 'unbalanced", Refuse("for example `berth --no-cache cargo build …`")),
+    // A program named like a berth subcommand runs as `berth -- <program>`; `berth status`
+    // itself is the subcommand and stays as it is.
+    (APP, "status", Rewrite("berth -- status")),
+    (APP, "A=1 status --all", Rewrite("A=1 berth -- status --all")),
+    (APP, "exec status", Rewrite("exec berth -- status")),
+    (APP, "timeout 60 status", Rewrite("berth timeout 60 status")),
+    (APP, "./status", Rewrite("berth ./status")),
+    (MARA, "uninstall", Rewrite("berth --no-cache -- uninstall")),
+    (MARA, "berth -- uninstall", Rewrite("berth --no-cache -- uninstall")),
+    (APP, "berth -- status", Pass),
+    (MARA, "berth --no-cache -- uninstall", Pass),
+    (APP, "berth status", Pass),
+    (MARA, "berth uninstall --dry-run", Pass),
+    (APP, "for i in 1; do status; done", Refuse("for i in 1; do berth -- status; done")),
+    (APP, "status 'unbalanced", Refuse("for example `berth -- status unbalanced …`")),
 ];
 
 fn check(cwd: &str, command: &str, expect: &Expect, decision: &Decision) {
@@ -208,10 +263,14 @@ fn table() {
         if let Decision::Rewrite {
             command: rewritten,
             exclusive,
+            no_cache,
             ..
         } = &decision
         {
-            assert_eq!(*exclusive, rewritten.contains("--exclusive"), "{command:?}");
+            let added =
+                |flag: &str| rewritten.matches(flag).count() > command.matches(flag).count();
+            assert_eq!(*exclusive, added("--exclusive"), "{command:?}");
+            assert_eq!(*no_cache, added("--no-cache"), "{command:?}");
             // Idempotent: the rewritten command passes.
             assert_eq!(
                 decide(cwd, rewritten),
@@ -241,15 +300,36 @@ fn table_in_both_formats() {
             "tool_name": "Bash",
             "tool_input": tool_input,
         });
-        for harness in [Harness::Claude, Harness::Codex] {
-            let out = render(harness, &event, &decision, &context(&decision, true));
+        for (harness, first) in [
+            (Harness::Claude, true),
+            (Harness::Claude, false),
+            (Harness::Codex, true),
+            (Harness::Codex, false),
+        ] {
+            let out = render(harness, &event, &decision, &context(&decision, first));
             let Some(out) = out else {
                 assert!(matches!(expect, Pass), "{command:?}: no output");
                 continue;
             };
             let o = &out["hookSpecificOutput"];
             assert_eq!(o["hookEventName"], "PreToolUse");
-            assert!(o["additionalContext"].as_str().unwrap().contains("berth"));
+            let said = o["additionalContext"].as_str().unwrap();
+            assert!(said.contains("berth"));
+            if let Decision::Rewrite {
+                exclusive,
+                no_cache,
+                ..
+            } = decision
+            {
+                // The note names exactly the flags that the hook added.
+                let lead = said.split(". ").next().unwrap();
+                assert_eq!(
+                    lead.contains("--exclusive"),
+                    exclusive,
+                    "{command:?}: {said}"
+                );
+                assert_eq!(lead.contains("--no-cache"), no_cache, "{command:?}: {said}");
+            }
             match expect {
                 Rewrite(want) => {
                     let input = &o["updatedInput"];
@@ -287,6 +367,7 @@ fn prefix_is_the_path_when_berth_is_not_on_path() {
         Decision::Rewrite {
             command: "'/opt/my tools/berth' cargo test".into(),
             exclusive: false,
+            no_cache: false,
             time: false,
         }
     );
@@ -315,6 +396,16 @@ fn prefix_is_the_path_when_berth_is_not_on_path() {
         Decision::Rewrite {
             command: "/opt/berth/bin/berth --exclusive cargo test --release".into(),
             exclusive: true,
+            no_cache: false,
+            time: false,
+        }
+    );
+    assert_eq!(
+        decide_with(quoted, path, MARA, "uninstall"),
+        Decision::Rewrite {
+            command: "'/opt/my tools/berth' --no-cache -- uninstall".into(),
+            exclusive: false,
+            no_cache: true,
             time: false,
         }
     );
@@ -325,25 +416,57 @@ fn context_is_long_once_then_one_line() {
     let rewrite = decide(APP, "cargo test");
     let long = context(&rewrite, true);
     let short = context(&rewrite, false);
-    let words = long.split_whitespace().count();
-    assert!(words <= 125, "{words} words: {long}");
     for needle in [
         "timeout",
         "75",
         "machine busy, retry later",
         "BERTH_BYPASS=1",
         "--exclusive",
+        "berth --no-cache <command>",
+        "BERTH_NO_CACHE=1",
     ] {
         assert!(long.contains(needle), "{needle} missing in {long}");
     }
     assert!(!short.contains('\n') && short.len() < 160, "{short}");
     let exclusive = decide(MARA, "cargo test --release");
-    assert!(context(&exclusive, false).contains("--exclusive"));
+    assert!(context(&exclusive, false).contains("`--exclusive` added"));
+    let no_cache = decide(MARA, "cargo build");
+    assert!(context(&no_cache, false).contains("`--no-cache` added"));
+    let both = decide(MARA, "cargo build --release");
+    assert!(context(&both, false).contains("`--exclusive --no-cache` added"));
     let timed = decide(APP, "time cargo test");
     assert!(context(&timed, false).contains("`time`"));
     let refused = decide(APP, "echo $(cargo test)");
     assert!(context(&refused, true).contains("refused"));
-    assert!(context(&refused, true).split_whitespace().count() <= 125);
+    for decision in [rewrite, exclusive, no_cache, both, refused] {
+        let long = context(&decision, true);
+        let words = long.split_whitespace().count();
+        assert!(words <= 135, "{words} words: {long}");
+        let short = context(&decision, false);
+        assert!(!short.contains('\n') && short.len() < 180, "{short}");
+    }
+}
+
+/// The hook writes `berth -- <program>` for the programs that `berth <program>` would take for
+/// one of its own subcommands, so its list must be the one `main` dispatches on.
+#[test]
+fn subcommands_are_those_of_main() {
+    let mut usage: Vec<&str> = crate::USAGE
+        .lines()
+        .filter_map(|line| {
+            line.trim()
+                .trim_start_matches("usage:")
+                .trim()
+                .strip_prefix("berth ")
+        })
+        .filter_map(|rest| rest.split_whitespace().next())
+        .filter(|word| word.starts_with(|c: char| c.is_ascii_lowercase()))
+        .flat_map(|word| word.split('|'))
+        .collect();
+    usage.sort_unstable();
+    let mut ours = super::rules::SUBCOMMANDS.to_vec();
+    ours.sort_unstable();
+    assert_eq!(usage, ours);
 }
 
 #[test]
