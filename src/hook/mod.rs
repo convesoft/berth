@@ -1,4 +1,6 @@
-//! `berth hook <claude|codex>`: PreToolUse hook that puts `berth` in front of heavy commands.
+//! `berth hook <claude|codex|antigravity>`: PreToolUse hook that puts `berth` in front of heavy
+//! commands. Claude Code and Codex send their shell tool's command; Antigravity (`agy`) sends its
+//! `run_command` tool's command line, and its `SessionStart` event gets the explanation.
 //!
 //! It reads the event on stdin and answers on stdout. Whatever goes wrong inside (bad JSON,
 //! another tool, unreadable configuration), it exits 0 without output, which lets the tool call
@@ -22,15 +24,17 @@ use std::process::ExitCode;
 enum Harness {
     Claude,
     Codex,
+    Antigravity,
 }
 
 pub fn main(args: &[String]) -> ExitCode {
     let harness = match args {
         [h] if h == "claude" => Harness::Claude,
         [h] if h == "codex" => Harness::Codex,
+        [h] if h == "antigravity" => Harness::Antigravity,
         _ => {
             // Exit 0 even here: exit status 2 from a hook blocks the tool call in Claude Code.
-            eprintln!("berth: usage: berth hook <claude|codex>");
+            eprintln!("berth: usage: berth hook <claude|codex|antigravity>");
             return ExitCode::SUCCESS;
         }
     };
@@ -46,16 +50,29 @@ pub fn main(args: &[String]) -> ExitCode {
 
 fn respond(harness: Harness, input: &str) -> Option<Value> {
     let event: Value = serde_json::from_str(input).ok()?;
+    if harness == Harness::Antigravity {
+        return antigravity(&event);
+    }
     if event.get("tool_name")?.as_str()? != "Bash" {
         return None;
     }
     let command = event.get("tool_input")?.get("command")?.as_str()?;
-    let cfg = config::load().ok()?;
     let cwd = event
         .get("cwd")
         .and_then(Value::as_str)
         .map(PathBuf::from)
         .or_else(|| std::env::current_dir().ok())?;
+    let decision = decide(command, cwd)?;
+    if decision == Decision::Pass {
+        return None;
+    }
+    let first = first_in_session(event.get("session_id").and_then(Value::as_str));
+    render(harness, &event, &decision, &context(&decision, first))
+}
+
+/// The analysis with the machine's configuration; `None` when the configuration cannot be loaded.
+fn decide(command: &str, cwd: PathBuf) -> Option<Decision> {
+    let cfg = config::load().ok()?;
     let patterns = Patterns::new(&cfg);
     let (prefix, self_path) = prefix();
     let project_of = |dir: &Path| project::of_dir(&cfg, dir);
@@ -67,12 +84,52 @@ fn respond(harness: Harness, input: &str) -> Option<Value> {
         prefix,
         self_path,
     };
-    let decision = analyze::analyze(&cx, command);
-    if decision == Decision::Pass {
-        return None;
+    Some(analyze::analyze(&cx, command))
+}
+
+/// Antigravity's events. Its `PreToolUse` denies the call when the answer is JSON without a
+/// `decision`, so every answer to it carries one, and a pass prints nothing.
+fn antigravity(event: &Value) -> Option<Value> {
+    match event.get("hookEventName")?.as_str()? {
+        "PreToolUse" => {
+            let call = event.get("toolCall")?;
+            if call.get("name")?.as_str()? != "run_command" {
+                return None;
+            }
+            let args = call.get("args")?;
+            let command = args.get("CommandLine")?.as_str()?;
+            let decision = decide(command, antigravity_cwd(event)?)?;
+            render_antigravity(&decision)
+        }
+        "SessionStart" => {
+            config::load().ok()?;
+            Some(json!({"injectSteps": [{"systemMessage": {"systemMessage": session_note()}}]}))
+        }
+        _ => None,
     }
-    let first = first_in_session(event.get("session_id").and_then(Value::as_str));
-    render(harness, &event, &decision, &context(&decision, first))
+}
+
+/// Where an Antigravity command runs: the tool call's own `Cwd`, else the agent's working
+/// directory, else its first workspace. The hook's own working directory is the folder of
+/// `hooks.json`, which says nothing about the command.
+fn antigravity_cwd(event: &Value) -> Option<PathBuf> {
+    fn text(v: Option<&Value>) -> Option<&str> {
+        v.and_then(Value::as_str).filter(|s| !s.is_empty())
+    }
+    let base = text(event.get("cwd")).or_else(|| {
+        text(
+            event
+                .get("workspacePaths")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first()),
+        )
+    });
+    let own = text(event.get("toolCall")?.get("args")?.get("Cwd"));
+    match (own, base) {
+        (Some(own), Some(base)) => Some(Path::new(base).join(own)),
+        (Some(own), None) => Some(own.into()),
+        (None, base) => base.map(PathBuf::from),
+    }
 }
 
 /// The answer for a decision other than `Pass`. Claude gets `updatedInput` without a permission
@@ -103,14 +160,66 @@ fn render(harness: Harness, event: &Value, decision: &Decision, context: &str) -
     Some(json!({ "hookSpecificOutput": out }))
 }
 
-const EXPLANATION: &str = "Heavy commands (builds, tests, linters, type checkers) are queued \
-machine-wide by `berth`, because several coding agents share this machine. Waiting in the queue \
-counts against the command's timeout, so heavy commands need a generous timeout. Measurements run \
-alone (`berth --exclusive`), which is why they may wait longer. Exit status 75 with `berth: machine \
-busy, retry later` means a measurement could not get the machine to itself: wait, then run the same \
-command again with the prefix; do not drop the prefix. `berth --no-cache <command>` (or \
-`BERTH_NO_CACHE=1`) runs a command without build caches, for when a build must really compile \
-everything. `BERTH_BYPASS=1` skips the queue, but using it is the user's decision.";
+/// Antigravity's answer. `ask` keeps its normal permission flow for the rewritten command, as
+/// for Claude Code; `allow` would approve it. The model sees neither the rewritten command nor a
+/// reason on a rewrite, only that a hook changed `CommandLine`; on a refusal the reason is all
+/// it reads, so it carries the short form of what the other harnesses get as context.
+fn render_antigravity(decision: &Decision) -> Option<Value> {
+    match decision {
+        Decision::Pass => None,
+        Decision::Rewrite { command, .. } => {
+            Some(json!({"decision": "ask", "overwrite": {"CommandLine": command}}))
+        }
+        Decision::Refuse { reason } => {
+            let reason = format!("{}\n\n{WAIT} {RETRY} {BYPASS}", reason.trim_end());
+            Some(json!({"decision": "deny", "reason": reason}))
+        }
+    }
+}
+
+// The explanation, sentence by sentence, so that the Antigravity texts share its wording.
+const QUEUED: &str = "Heavy commands (builds, tests, linters, type checkers) are queued \
+machine-wide by `berth`, because several coding agents share this machine.";
+const TIMEOUT: &str = "Waiting in the queue counts against the command's timeout, so heavy \
+commands need a generous timeout.";
+const MEASUREMENTS: &str = "Measurements run alone (`berth --exclusive`), which is why they may \
+wait longer.";
+const RETRY: &str = "Exit status 75 with `berth: machine busy, retry later` means a measurement \
+could not get the machine to itself: wait, then run the same command again with the prefix; do \
+not drop the prefix.";
+const NO_CACHE: &str = "`berth --no-cache <command>` (or `BERTH_NO_CACHE=1`) runs a command \
+without build caches, for when a build must really compile everything.";
+const BYPASS: &str = "`BERTH_BYPASS=1` skips the queue, but using it is the user's decision.";
+/// Antigravity's `run_command` takes no timeout: it sends a command that outlasts
+/// `WaitMsBeforeAsync` to the background, so the wait cannot use a timeout up.
+const WAIT: &str = "A heavy command may first wait in the queue: `berth` prints its queue \
+position on stderr (`berth: waiting for a slot, position 2 in the queue`), and the wait counts as \
+part of the command's run time.";
+
+fn explanation() -> String {
+    [QUEUED, TIMEOUT, MEASUREMENTS, RETRY, NO_CACHE, BYPASS].join(" ")
+}
+
+/// What an Antigravity agent learns once per conversation, at its start. It never sees the
+/// rewritten command, so the text names the notice it does see instead.
+fn session_note() -> String {
+    [
+        "A hook puts `berth` in front of the heavy commands you run with `run_command`, and \
+         `berth --exclusive` in front of measurements.",
+        QUEUED,
+        "You do not see the rewritten command: when the tool result of a heavy command starts \
+         with \"A pre-tool hook changed the arguments of this tool call before it ran. Changed: \
+         CommandLine.\", the hook added `berth`.",
+        WAIT,
+        MEASUREMENTS,
+        RETRY,
+        NO_CACHE,
+        BYPASS,
+        "Where it cannot add the prefix safely (a heavy command in a loop or in `$(…)`), the \
+         hook refuses the command and says how to run it.",
+    ]
+    .join(" ")
+}
 
 const TIME_NOTE: &str = " `time` now also counts the wait in the queue.";
 
@@ -155,7 +264,7 @@ fn context(decision: &Decision, first: bool) -> String {
         ),
     };
     let mut text = if first {
-        format!("{lead} {EXPLANATION}")
+        format!("{lead} {}", explanation())
     } else {
         line.to_string()
     };

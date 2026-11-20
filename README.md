@@ -11,7 +11,7 @@ berth --exclusive cargo test --test performance --release   # a measurement: run
 Several coding agents work on this machine at once, each in its own git worktree. Most of the
 time they do not build or test, but sometimes many do at once. `berth` bounds the machine total
 and leaves every heavy command free to use many cores while it runs. Agents do not type the
-prefix: a hook in the user-level configuration of Claude Code and of Codex adds it.
+prefix: a hook in the user-level configuration of Claude Code, of Codex and of Antigravity adds it.
 
 This file specifies the interface. Parts marked *(planned)* are not implemented yet; remove the
 mark when the part works, and keep this file true to what the code does.
@@ -192,15 +192,23 @@ environment, and without a message. The one exception is a measurement, which ex
 
 ## Hook
 
-`berth hook claude` and `berth hook codex` are `PreToolUse` command hooks for the shell tool. They
-read the hook event as JSON on stdin and answer on stdout.
+`berth hook claude`, `berth hook codex` and `berth hook antigravity` are `PreToolUse` command hooks
+for the shell tool: Claude Code's and Codex's `Bash`, Antigravity's (`agy`) `run_command`. They read
+the hook event as JSON on stdin and answer on stdout. Antigravity's also answers its `SessionStart`
+event ("What the agent learns").
 
 ```jsonc
 // ~/.claude/settings.json
 {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [
   {"type": "command", "command": "/path/to/berth hook claude", "timeout": 10}]}]}}
 // ~/.codex/hooks.json: the same with "berth hook codex", then trust it (/hooks in the CLI)
-// `berth install` writes both, and Codex's trust entry ("Installing")
+// <gemini dir>/config/hooks.json (Antigravity): a named hook, both events
+{"berth": {
+  "PreToolUse": [{"matcher": "run_command", "hooks": [
+    {"type": "command", "command": "/path/to/berth hook antigravity", "timeout": 10}]}],
+  "SessionStart": [
+    {"type": "command", "command": "/path/to/berth hook antigravity", "timeout": 10}]}}
+// `berth install` writes all three, and Codex's trust entry ("Installing")
 ```
 
 For each simple command of the shell command line (`cd x && cargo test | tail` holds three), the
@@ -265,20 +273,45 @@ rules of this machine's projects.
 absolute path of the running executable, so that the rewritten command works where `berth` is not
 installed. Both forms count as an existing prefix.
 
-**What the agent learns** reaches it through `additionalContext` only. The first rewritten or
-refused command of a session carries a short explanation: heavy commands are queued machine-wide
-and the prefix was added for that; the wait counts against the command's timeout; exit status 75
-with `berth: machine busy, retry later` means wait and run the same command again, prefix
-included; measurements run alone and may wait longer; `berth --no-cache <command>` (or
+**The working directory** of the analysis (for `cd` and the project) is the event's `cwd`; for
+Antigravity the tool call's own `Cwd` when it has one (relative to `cwd`), else `cwd`, else the
+first of `workspacePaths`, and without any of them the command passes. Antigravity runs the hook in
+the folder of `hooks.json`, so the hook's own working directory says nothing about the command.
+
+**The answer.** Claude Code gets `updatedInput` with the whole tool input and no permission
+decision, Codex `updatedInput` with `permissionDecision: "allow"`, a refusal `permissionDecision:
+"deny"` with the reason ("Harnesses" below). Antigravity gets `{"decision": "ask", "overwrite":
+{"CommandLine": "<rewritten>"}}`, which keeps its normal permission flow for the call, or
+`{"decision": "deny", "reason": "<reason>"}`; a pass prints nothing, because Antigravity denies a
+call whose hook prints JSON without a `decision`.
+
+**What the agent learns** reaches Claude Code and Codex through `additionalContext` only. The first
+rewritten or refused command of a session carries a short explanation: heavy commands are queued
+machine-wide and the prefix was added for that; the wait counts against the command's timeout;
+exit status 75 with `berth: machine busy, retry later` means wait and run the same command again,
+prefix included; measurements run alone and may wait longer; `berth --no-cache <command>` (or
 `BERTH_NO_CACHE=1`) runs a command without build caches, for when a build must really compile
 everything; `BERTH_BYPASS=1` is the user's decision. Later commands carry one line. The first
 sentence, or the one line, says so when the hook added `--exclusive` or `--no-cache`. An empty file
 per session in `<runtime dir>/hook-sessions` remembers the session; when that fails, every answer
 carries the explanation.
 
+Antigravity has no such channel on a rewrite: its model sees neither the rewritten command nor a
+reason, only a tool result that starts with `A pre-tool hook changed the arguments of this tool call
+before it ran. Changed: CommandLine.` So the explanation goes into the conversation at its start
+instead, as a system message from the `SessionStart` event (`injectSteps`), once per conversation by
+construction, with no marker file. It shares the explanation's sentences except the one on the
+timeout (`run_command` takes no timeout; it sends a command that outlasts `WaitMsBeforeAsync` to the
+background), and adds what an agent that does not see the prefix needs: that this notice on a heavy
+command means the hook added `berth`, that the command may wait in the queue and `berth` prints its
+queue position on stderr, and that the wait counts as part of the command's run time. A refusal's
+reason is all the model reads of it, so it carries the reason with the command to run instead and,
+after it, the short form: the queue, exit status 75, `BERTH_BYPASS=1`. With a configuration that
+cannot be loaded, `SessionStart` gets no answer either.
+
 **Never in the way.** The hook starts no process and answers in well under a millisecond of its
-own work. On any internal error (bad JSON, another tool, a command that is not a string, an
-unreadable or invalid configuration, unknown arguments) it exits 0 without output, which lets
+own work. On any internal error (bad JSON, another tool or event, a command that is not a string,
+an unreadable or invalid configuration, unknown arguments) it exits 0 without output, which lets
 the tool call continue unchanged; it exits 0 even on a usage error, because exit status 2 from a
 hook blocks the call in Claude Code.
 
@@ -337,24 +370,37 @@ separated by spaces:
 
 ### Harnesses
 
-Verified on this machine (Claude Code 2.1.325, Codex CLI 0.169.0), with user-level hooks in
-disposable configuration directories:
+Verified on this machine (Claude Code 2.1.325, Codex CLI 0.169.0, Antigravity CLI `agy` 1.5.13
+through `agy acp`, as T3 Code runs it), with user-level hooks in disposable configuration
+directories:
 
-| | Claude Code | Codex |
-| --- | --- | --- |
-| Hook file | `settings.json` in the config directory (`CLAUDE_CONFIG_DIR`, default `~/.claude`) | `hooks.json` in `CODEX_HOME` (default `~/.codex`) |
-| Fires under T3 Code | yes: T3 starts `claude` without `--setting-sources`, so user settings load | yes: T3 starts `codex app-server` with the default `CODEX_HOME` |
-| Event input | `tool_name` `Bash`, `tool_input.command` and other fields (`description`, `timeout`, `run_in_background`), `cwd`, `session_id`, `permission_mode` | `tool_name` `Bash`, `tool_input` with only `command`, `cwd`, `session_id`, `permission_mode` (`bypassPermissions` under T3 Code, `default` with an approval policy that asks) |
-| Rewrite | `hookSpecificOutput.updatedInput` with the whole input object; no `permissionDecision`, so the normal permission flow judges the rewritten command | `hookSpecificOutput.updatedInput` with `command`, only together with `permissionDecision: "allow"` |
-| What `allow` does | not sent | the rewritten command still goes through Codex's approval and sandbox: with `approvalPolicy: "untrusted"` Codex still asked to approve `berth cargo test`, and under `on-request` with `workspace-write` it still ran inside the sandbox |
-| Context for the agent | `hookSpecificOutput.additionalContext`, shown to the model as a system reminder next to the tool result, also on a refusal | the same, shown to the model as a developer message, also on a refusal |
-| Refuse | `permissionDecision: "deny"` with `permissionDecisionReason`, which the model reads as the tool error | the same; Codex appends `. Command: <original command>` to the reason |
-| Trust | none | a hook runs only when `config.toml` has `[hooks.state."<hooks.json path>:pre_tool_use:<group>:<handler>"] trusted_hash = "<hash>"`; the app-server request `hooks/list` returns each hook's `key` and `currentHash`. An untrusted hook is skipped silently. The hash depends on the hook's definition (its event and command, for instance), not on its position or the file's path; the key holds the position |
-| Hook added while running | a running session uses it from its next tool call (the settings file watcher picked it up within seconds) | a running `codex app-server` reads `hooks.json` and the trust entries again for every `hooks/list` and every new thread: threads started or resumed afterwards run the hook; a new turn in a thread that was already open does not |
+| | Claude Code | Codex | Antigravity |
+| --- | --- | --- | --- |
+| Hook file | `settings.json` in the config directory (`CLAUDE_CONFIG_DIR`, default `~/.claude`) | `hooks.json` in `CODEX_HOME` (default `~/.codex`) | `config/hooks.json` in the gemini directory (`--gemini-dir`; started by hand, `~/.gemini`), and no other file: with `--gemini-dir` elsewhere, `~/.gemini/config/hooks.json` is not read. Top-level keys are hook names; `PreToolUse` lists groups (`matcher`, `hooks`), `SessionStart` lists handlers; a named hook can carry `"enabled": false` |
+| Fires under T3 Code | yes: T3 starts `claude` without `--setting-sources`, so user settings load | yes: T3 starts `codex app-server` with the default `CODEX_HOME` | yes, from the profile: T3 starts `agy acp --gemini-dir <profile> --app-data-dir antigravity-acp` with `GEMINI_HOME=<profile>`, the profile being `~/.t3/userdata/providers/antigravity/<hash>/`. The hook command runs through `sh -c` in the folder of `hooks.json`, with agy's environment |
+| Event input | `tool_name` `Bash`, `tool_input.command` and other fields (`description`, `timeout`, `run_in_background`), `cwd`, `session_id`, `permission_mode` | `tool_name` `Bash`, `tool_input` with only `command`, `cwd`, `session_id`, `permission_mode` (`bypassPermissions` under T3 Code, `default` with an approval policy that asks) | `hookEventName` `PreToolUse`, `toolCall.name` `run_command`, `toolCall.args` with `CommandLine` and other fields (`WaitMsBeforeAsync`, `toolSummary`, `Cwd`, `IsDaemon`, `BypassSandbox`), `cwd`, `workspacePaths`, `conversationId`; no permission mode. `SessionStart` has the same common fields and no `toolCall` |
+| Rewrite | `hookSpecificOutput.updatedInput` with the whole input object; no `permissionDecision`, so the normal permission flow judges the rewritten command | `hookSpecificOutput.updatedInput` with `command`, only together with `permissionDecision: "allow"` | `decision: "ask"` with `overwrite: {"CommandLine": …}`, merged into `args` (shallow). The permission flow stays as without the hook: in mode `default` the client is asked once, and the request shows the original command; in mode `auto` it is not asked. JSON without `decision` denies the call |
+| What `allow` does | not sent | the rewritten command still goes through Codex's approval and sandbox: with `approvalPolicy: "untrusted"` Codex still asked to approve `berth cargo test`, and under `on-request` with `workspace-write` it still ran inside the sandbox | not sent; in mode `default` the client was still asked (the bundled documentation says `allow` approves) |
+| Context for the agent | `hookSpecificOutput.additionalContext`, shown to the model as a system reminder next to the tool result, also on a refusal | the same, shown to the model as a developer message, also on a refusal | none on a rewrite: the model sees neither the new command nor a reason, only that a hook changed `CommandLine`. The `SessionStart` answer `{"injectSteps": [{"systemMessage": {"systemMessage": …}}]}` reaches the model as `The following system message was injected by a SessionStart hook: …`, and the agent could repeat it |
+| Refuse | `permissionDecision: "deny"` with `permissionDecisionReason`, which the model reads as the tool error | the same; Codex appends `. Command: <original command>` to the reason | `decision: "deny"` with `reason`; the model reads `tool call denied by pre-tool hook: <reason>` as the tool error, and ran the example it gave |
+| Trust | none | a hook runs only when `config.toml` has `[hooks.state."<hooks.json path>:pre_tool_use:<group>:<handler>"] trusted_hash = "<hash>"`; the app-server request `hooks/list` returns each hook's `key` and `currentHash`. An untrusted hook is skipped silently. The hash depends on the hook's definition (its event and command, for instance), not on its position or the file's path; the key holds the position | none: a hook in a fresh profile fires at once |
+| Hook added while running | a running session uses it from its next tool call (the settings file watcher picked it up within seconds) | a running `codex app-server` reads `hooks.json` and the trust entries again for every `hooks/list` and every new thread: threads started or resumed afterwards run the hook; a new turn in a thread that was already open does not | a running `agy acp` reads `hooks.json` again: in a conversation that was already open, the command of the next prompt was rewritten, but that conversation's `SessionStart` had passed, so it gets no explanation; a new conversation in the same process gets both. The empty `{}` that `uninstall` leaves is accepted |
 
 Inside Codex's `workspace-write` sandbox the user's systemd bus and local TCP are unreachable and
 the runtime directory is read-only (`flock` on an existing file still works), so `berth` fails
 open there. T3 Code runs Codex with full access, where everything works.
+
+Antigravity has one other tool that starts processes, `run_workflow`, which runs a workflow script
+(`Script` or `ScriptPath`, `Args`); the hook leaves it alone. In agy's mode `auto` a command runs in
+agy's sandbox: its own PID and user namespaces, `NoNewPrivs`, no `XDG_RUNTIME_DIR`, no
+`DBUS_SESSION_BUS_ADDRESS` and no `/run/user/<uid>`; the workspace and `TMPDIR` stay writable. There
+`berth` has neither its runtime directory (unless `BERTH_RUNTIME_DIR` names a visible one) nor the
+user bus: a heavy command runs at once, without a slot or a scope, after two lines on stderr, and a
+measurement exits 75 every time, since it does not run unguarded. The agent can ask for a command to
+run outside the sandbox (`BypassSandbox`), and in mode `auto` such a command ran without a
+permission request. T3 Code uses agy's mode `auto` only for its own runtime mode Auto; in its other
+modes agy stays in mode `default` and T3 Code answers the permission requests, so commands run
+outside the sandbox, where everything works.
 
 ## Installing
 
@@ -375,8 +421,10 @@ berth uninstall --dry-run
 | `--config-dir DIR` | `$XDG_CONFIG_HOME`, else `~/.config` |
 | `--claude-dir DIR` | `$CLAUDE_CONFIG_DIR`, else `~/.claude` (where Claude Code reads its settings) |
 | `--codex-home DIR` | `$CODEX_HOME`, else `~/.codex` (where Codex reads its hooks) |
+| `--gemini-dir DIR` | `$GEMINI_HOME`, else `~/.gemini` (where `agy` started by hand reads its hooks) |
+| `--t3-dir DIR` | `$T3CODE_HOME`, else `~/.t3` (T3 Code's home, which holds its Antigravity profiles) |
 | `--config FILE` | `install` only: the configuration to create when there is none |
-| `--no-claude`, `--no-codex` | skip a harness |
+| `--no-claude`, `--no-codex`, `--no-antigravity` | skip a harness |
 
 `berth install`, in this order:
 
@@ -403,9 +451,24 @@ berth uninstall --dry-run
    must equal the old file plus that entry, or nothing is written. A last `hooks/list` confirms
    that Codex reports the hook `trusted`. Without `codex`, or when its app server does not answer,
    the Codex step is skipped; no hash is guessed.
-5. **Checks.** `<bin dir>/berth --version` runs; `<bin dir>` is on `PATH` (only a warning: the
+5. **Antigravity.** Adds the named hook `berth` shown under "Hook" (both events, the installed
+   path, timeout 10) to every `hooks.json` that `agy` reads, or, where a `berth` hook that runs
+   `berth hook antigravity` (from any path) is already there, points its handlers at the installed
+   path and adds the event it lacks; its other fields, such as `"enabled": false`, stay. The files
+   are `<gemini dir>/config/hooks.json` and `<profile>/config/hooks.json` for every directory
+   `<t3 dir>/userdata/providers/antigravity/<profile>/` that has a `config` directory, found when
+   the command runs: T3 Code names such a profile by a hash of its Antigravity provider instance
+   and points `agy` at it. A file reached twice (a gemini directory that is a profile, or a link to one) is
+   handled once. Without the gemini directory that target is skipped, and its `config` directory
+   is created only when the gemini directory exists; no profile is no error. A top-level `berth`
+   key that does not run `berth hook antigravity` is someone else's: that file is left alone and
+   reported, and the step is incomplete. Only the `berth` key changes: the other named hooks and
+   their order stay, and the file keeps its indentation.
+6. **Checks.** `<bin dir>/berth --version` runs; `<bin dir>` is on `PATH` (only a warning: the
    hooks name berth by its path, but `berth status` typed in a shell needs it); each installed
-   hook rewrites a `PreToolUse` event for `cargo build`, with the installed configuration.
+   hook rewrites a `PreToolUse` event for `cargo build`, with the installed configuration; the
+   Antigravity hook answers it with `decision` `ask` and a rewritten `CommandLine`, and answers a
+   `SessionStart` event with the injected explanation.
 
 Before it changes an existing file, a run writes a backup beside it,
 `<name>.berth-backup-<UTC time>` (`settings.json.berth-backup-20261115T113000Z`), and names it.
@@ -413,16 +476,20 @@ The binary gets no backup. A file that is a symbolic link is changed where it po
 is written through a temporary file and a rename, and a file that changed between the plan and
 the write is left alone.
 
-`berth uninstall` removes what `install` added: the handlers that run `berth hook claude` or
-`berth hook codex` (with the groups and the `PreToolUse` key that only they filled; other hooks
-and keys stay), the trust tables of the removed positions in Codex's `config.toml`, also a stale
-entry whose hash `install` replaced, and the binary if it is a berth. Codex keys trust by position,
-so the trust tables of the hooks behind a removed one move to their new positions. The
-configuration file, the caches and the backups stay. It needs no `codex` and works on any part
-of an installation. A JSON file in the form the harness writes comes back byte for byte after
-`install` and `uninstall`; one in another form comes back with the same content, in the
-indentation it had. Codex's `config.toml` comes back byte for byte when `install` appended the
-trust table; where it replaced a stale entry, that entry is gone afterwards.
+`berth uninstall` removes what `install` added: the handlers that run `berth hook claude` or `berth
+hook codex` (with the groups and the `PreToolUse` key that only they filled; other hooks and keys
+stay), in each Antigravity `hooks.json` the handlers that run `berth hook antigravity` from the
+named hook `berth` (with the hook itself when nothing but `enabled` is left in it; other named hooks
+stay), the trust tables of the removed positions in Codex's `config.toml`, also a stale entry whose
+hash `install` replaced, and the binary if it is a berth. Codex keys trust by position, so the trust
+tables of the hooks behind a removed one move to their new positions. The configuration file, the
+caches and the backups stay. It needs no `codex` and works on any part of an installation. A JSON
+file in the form the harness writes (two spaces, final newline) comes back byte for byte after
+`install` and `uninstall`; one in another form comes back with the same content, in the indentation
+it had. A file that `install` created stays, as the empty object it then holds: `{"hooks": {}}` for
+Claude Code and Codex, `{}` for Antigravity, which `agy` accepts. Codex's `config.toml` comes back
+byte for byte when `install` appended the trust table; where it replaced a stale entry, that entry
+is gone afterwards.
 
 Exit status: 0 when every step was done; 1 when one was skipped or failed and the installation
 or removal is incomplete (the messages on stderr say why); 2 for a usage error.
@@ -431,7 +498,13 @@ A running Claude Code session uses a new hook from its next tool call on. A runn
 server uses it in threads started or resumed afterwards, but not in the threads it already has
 open ("Harnesses" above). T3 Code keeps one app server for all Codex threads: new threads get the
 hook at once, and threads that were open during the installation get it when T3 Code restarts
-its app server.
+its app server. A running `agy acp` rewrites commands from the next prompt on in every
+conversation, and conversations started afterwards also get the explanation; those already open
+do not, since their `SessionStart` has passed.
+
+T3 Code creates a new Antigravity profile directory when its Antigravity provider configuration
+changes, and `agy` then reads that profile's `hooks.json`: the new profile has no hook until
+`berth install` runs again.
 
 ## Configuration
 

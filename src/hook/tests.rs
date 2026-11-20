@@ -1,7 +1,7 @@
-//! The analysis as a table of commands and expected answers, rendered for both harnesses.
+//! The analysis as a table of commands and expected answers, rendered for every harness.
 
 use super::analyze::{Context, Decision, Patterns, analyze};
-use super::{Harness, context, render};
+use super::{Harness, antigravity_cwd, context, render, render_antigravity, session_note};
 use crate::config::Config;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -340,6 +340,7 @@ fn table_in_both_formats() {
                     match harness {
                         Harness::Claude => assert!(o.get("permissionDecision").is_none()),
                         Harness::Codex => assert_eq!(o["permissionDecision"], "allow"),
+                        Harness::Antigravity => unreachable!("render_antigravity answers it"),
                     }
                 }
                 Refuse(want) => {
@@ -356,6 +357,91 @@ fn table_in_both_formats() {
             }
         }
     }
+}
+
+#[test]
+fn table_in_antigravity_format() {
+    for (cwd, command, expect) in TABLE {
+        let decision = decide(cwd, command);
+        let out = render_antigravity(&decision);
+        match (expect, out) {
+            (Pass, None) => {}
+            (Rewrite(want), Some(out)) => {
+                assert_eq!(
+                    out,
+                    json!({"decision": "ask", "overwrite": {"CommandLine": want}}),
+                    "{command:?}"
+                );
+            }
+            (Refuse(want), Some(out)) => {
+                assert_eq!(out["decision"], "deny", "{command:?}");
+                assert_eq!(out.as_object().unwrap().len(), 2, "{out}");
+                let reason = out["reason"].as_str().unwrap();
+                assert!(
+                    reason.contains(want),
+                    "{command:?}: {want:?} not in {reason:?}"
+                );
+                // The reason is all the model reads, so it carries the short explanation.
+                for needle in ["machine busy, retry later", "BERTH_BYPASS=1", "position"] {
+                    assert!(reason.contains(needle), "{needle} missing in {reason}");
+                }
+            }
+            (_, out) => panic!("{command:?} in {cwd}: expected {expect:?}, got {out:?}"),
+        }
+    }
+}
+
+#[test]
+fn antigravity_commands_run_in_their_own_cwd_else_the_agents() {
+    let event = |args: Value, cwd: Option<&str>, workspaces: &[&str]| {
+        let mut event = json!({
+            "hookEventName": "PreToolUse",
+            "workspacePaths": workspaces,
+            "toolCall": {"name": "run_command", "args": args},
+        });
+        if let Some(cwd) = cwd {
+            event["cwd"] = cwd.into();
+        }
+        antigravity_cwd(&event)
+    };
+    let command = |cwd: Value| json!({"CommandLine": "cargo test", "Cwd": cwd});
+    let path = |p: &str| Some(PathBuf::from(p));
+    assert_eq!(event(command("/a".into()), Some("/b"), &["/c"]), path("/a"));
+    assert_eq!(
+        event(command("x".into()), Some("/b"), &["/c"]),
+        path("/b/x")
+    );
+    assert_eq!(event(command("".into()), Some("/b"), &["/c"]), path("/b"));
+    assert_eq!(event(command(Value::Null), None, &["/c", "/d"]), path("/c"));
+    assert_eq!(
+        event(json!({"CommandLine": "x"}), Some(""), &["/c"]),
+        path("/c")
+    );
+    assert_eq!(event(json!({"CommandLine": "x"}), None, &[]), None);
+    assert_eq!(event(command("/a".into()), None, &[]), path("/a"));
+}
+
+#[test]
+fn antigravity_session_note_explains_what_the_agent_cannot_see() {
+    let note = session_note();
+    for needle in [
+        "A pre-tool hook changed the arguments of this tool call before it ran. Changed: \
+         CommandLine.",
+        "`berth --exclusive`",
+        "stderr",
+        "position 2 in the queue",
+        "75",
+        "machine busy, retry later",
+        "`berth --no-cache <command>`",
+        "BERTH_NO_CACHE=1",
+        "BERTH_BYPASS=1",
+        "refuses",
+    ] {
+        assert!(note.contains(needle), "{needle} missing in {note}");
+    }
+    assert!(!note.contains("timeout"), "{note}");
+    let words = note.split_whitespace().count();
+    assert!(words <= 220, "{words} words: {note}");
 }
 
 #[test]

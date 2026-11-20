@@ -447,3 +447,178 @@ fn a_program_named_like_a_subcommand_runs_as_the_program() {
     );
     assert!(!run(&format!("{} status", exe())).contains("program:"));
 }
+
+/// An Antigravity event: `run_command` with `args`, from an agent in `cwd`.
+fn agy_event(args: Value, cwd: Option<&Path>, workspaces: &[&Path]) -> String {
+    let mut event = json!({
+        "hookEventName": "PreToolUse",
+        "conversationId": "22e2c1f0-agy",
+        "workspacePaths": workspaces,
+        "modelName": "auto",
+        "lastUserInput": "build it",
+        "stepIdx": 2,
+        "transcriptPath": "/dev/null",
+        "artifactDirectoryPath": "/dev/null",
+        "toolCall": {"id": "call_1", "name": "run_command", "args": args},
+    });
+    if let Some(cwd) = cwd {
+        event["cwd"] = json!(cwd);
+    }
+    event.to_string()
+}
+
+fn agy_command(command: &str) -> Value {
+    json!({"CommandLine": command, "WaitMsBeforeAsync": 5000, "toolSummary": "run it"})
+}
+
+/// Runs `berth hook antigravity`; None when it printed nothing.
+fn agy(hook: &Hook, stdin: &str) -> Option<Value> {
+    let out = hook.run(&["antigravity"], stdin);
+    assert!(out.status.success(), "{out:?}");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    if stdout.trim().is_empty() {
+        return None;
+    }
+    Some(serde_json::from_str(&stdout).unwrap())
+}
+
+#[test]
+fn antigravity_rewrite_asks_with_the_new_command_line_only() {
+    let dir = Dir::new();
+    let hook = Hook::new(&dir);
+    let answer = agy(
+        &hook,
+        &agy_event(agy_command("cargo test 2>&1 | tail"), Some(&dir.0), &[]),
+    );
+    assert_eq!(
+        answer,
+        Some(json!({"decision": "ask",
+                    "overwrite": {"CommandLine": format!("{} cargo test 2>&1 | tail", exe())}}))
+    );
+}
+
+#[test]
+fn antigravity_refusal_carries_the_example_and_the_short_explanation() {
+    let dir = Dir::new();
+    let answer = agy(
+        &Hook::new(&dir),
+        &agy_event(
+            agy_command("for c in a b; do cargo test -p $c; done"),
+            Some(&dir.0),
+            &[],
+        ),
+    )
+    .unwrap();
+    assert_eq!(answer["decision"], "deny");
+    assert_eq!(answer.as_object().unwrap().len(), 2, "{answer}");
+    let reason = answer["reason"].as_str().unwrap();
+    assert!(
+        reason.contains(&format!(
+            "for c in a b; do {} cargo test -p $c; done",
+            exe()
+        )),
+        "{reason}"
+    );
+    assert!(reason.contains("machine busy, retry later"), "{reason}");
+}
+
+/// Antigravity denies a call whose hook prints JSON without `decision`, so every pass and every
+/// error prints nothing at all.
+#[test]
+fn antigravity_passes_print_nothing() {
+    let dir = Dir::new();
+    let hook = Hook::new(&dir);
+    for command in ["cargo fmt", "git status", "ls", "berth cargo test"] {
+        assert_eq!(
+            agy(&hook, &agy_event(agy_command(command), Some(&dir.0), &[])),
+            None,
+            "{command}"
+        );
+    }
+    let view = json!({"hookEventName": "PreToolUse", "cwd": dir.0,
+                      "toolCall": {"name": "view_file", "args": {"AbsolutePath": "/etc/hostname"}}});
+    let post = json!({"hookEventName": "PostToolUse", "cwd": dir.0,
+                      "toolCall": {"name": "run_command", "args": {"CommandLine": "cargo test"}}});
+    let stop = json!({"hookEventName": "Stop", "cwd": dir.0});
+    let not_text = json!({"hookEventName": "PreToolUse", "cwd": dir.0,
+                          "toolCall": {"name": "run_command", "args": {"CommandLine": ["cargo", "test"]}}});
+    for input in [
+        view.to_string(),
+        post.to_string(),
+        stop.to_string(),
+        not_text.to_string(),
+        agy_event(agy_command("cargo test"), None, &[]),
+        "not json".to_string(),
+        String::new(),
+    ] {
+        let out = hook.run(&["antigravity"], &input);
+        assert!(out.status.success());
+        assert!(out.stdout.is_empty(), "{input}: {out:?}");
+    }
+    let broken = Hook::new(&dir).config("slots = \"four\"\n");
+    assert_eq!(
+        agy(
+            &broken,
+            &agy_event(agy_command("cargo test"), Some(&dir.0), &[])
+        ),
+        None
+    );
+}
+
+#[test]
+fn antigravity_session_start_injects_the_explanation() {
+    let dir = Dir::new();
+    let event = json!({"hookEventName": "SessionStart", "conversationId": "c", "cwd": dir.0,
+                       "workspacePaths": [dir.0]});
+    let answer = agy(&Hook::new(&dir), &event.to_string()).unwrap();
+    let steps = answer["injectSteps"].as_array().unwrap();
+    assert_eq!(steps.len(), 1, "{answer}");
+    let text = steps[0]["systemMessage"]["systemMessage"].as_str().unwrap();
+    assert!(
+        text.contains("A pre-tool hook changed the arguments"),
+        "{text}"
+    );
+    assert!(text.contains("machine busy, retry later"), "{text}");
+    let broken = Hook::new(&dir).config("heavy = [");
+    assert_eq!(agy(&broken, &event.to_string()), None);
+}
+
+/// The project, and with it the measurement patterns, comes from the tool call's `Cwd`, else the
+/// agent's `cwd`, else its first workspace: never from the hook's own working directory.
+#[test]
+fn antigravity_finds_the_project_where_the_command_runs() {
+    let dir = Dir::new();
+    let mara = dir.path("mara");
+    let elsewhere = dir.path("elsewhere");
+    std::fs::create_dir_all(mara.join(".git")).unwrap();
+    std::fs::write(mara.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let hook = Hook::new(&dir).config("[project.mara]\nexclusive = [\"cargo build\"]\n");
+    let line = |args: Value, cwd: Option<&Path>, workspaces: &[&Path]| {
+        agy(&hook, &agy_event(args, cwd, workspaces)).map(|a| a["overwrite"]["CommandLine"].clone())
+    };
+    let exclusive = Some(json!(format!("{} --exclusive cargo build", exe())));
+    let shared = Some(json!(format!("{} cargo build", exe())));
+    let with_cwd = |cwd: &Path| {
+        let mut args = agy_command("cargo build");
+        args["Cwd"] = json!(cwd);
+        args
+    };
+    assert_eq!(line(with_cwd(&mara), Some(&elsewhere), &[]), exclusive);
+    assert_eq!(line(with_cwd(&elsewhere), Some(&mara), &[&mara]), shared);
+    assert_eq!(
+        line(agy_command("cargo build"), Some(&mara), &[]),
+        exclusive
+    );
+    let mut relative = agy_command("cargo build");
+    relative["Cwd"] = json!("mara");
+    assert_eq!(line(relative, Some(&dir.0), &[]), exclusive);
+    assert_eq!(
+        line(agy_command("cargo build"), None, &[&mara, &elsewhere]),
+        exclusive
+    );
+    assert_eq!(
+        line(agy_command("cargo build"), None, &[&elsewhere, &mara]),
+        shared
+    );
+}
