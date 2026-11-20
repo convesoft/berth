@@ -1,9 +1,10 @@
-//! `berth install` and `berth uninstall` against fixture directories: the real binary, real
-//! files and, for the Codex trust step, the real `codex app-server` (which needs no login for
-//! `hooks/list`; those tests skip with a note when `codex` is not installed). Every run passes
-//! all target directories explicitly and points the environment's defaults into the fixture, so
-//! nothing outside it is touched. HOME stays as it is except in the test of the defaults,
-//! because a `codex` installed through mise needs the real HOME to start.
+//! `berth install` and `berth uninstall` against fixture directories: the real binary, real files
+//! and, for the Codex trust step, the real `codex app-server` (which needs no login for
+//! `hooks/list`; those tests skip with a note when `codex` is not installed). Every run passes all
+//! target directories explicitly (Antigravity's gemini directory and T3 Code's home too) and points
+//! the environment's defaults into the fixture, so nothing outside it is touched. HOME stays as it
+//! is except in the test of the defaults, because a `codex` installed through mise needs the real
+//! HOME to start.
 
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -80,10 +81,12 @@ impl Fixture {
         self.path("codex/hooks.json").display().to_string()
     }
 
+    /// `berth <subcommand> <fixture directories> <rest of args>`: options in `args` come last,
+    /// so a test can point one of the directories elsewhere in the fixture.
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(BERTH);
         command
-            .args(args)
+            .args(&args[..1])
             .arg("--bin-dir")
             .arg(self.path("bin"))
             .arg("--config-dir")
@@ -92,9 +95,16 @@ impl Fixture {
             .arg(self.path("claude"))
             .arg("--codex-home")
             .arg(self.path("codex"))
+            .arg("--gemini-dir")
+            .arg(self.path("gemini"))
+            .arg("--t3-dir")
+            .arg(self.path("t3"))
+            .args(&args[1..])
             .env("XDG_CONFIG_HOME", self.path("config"))
             .env("CLAUDE_CONFIG_DIR", self.path("claude"))
             .env("CODEX_HOME", self.path("codex"))
+            .env("GEMINI_HOME", self.path("gemini"))
+            .env("T3CODE_HOME", self.path("t3"))
             .env("BERTH_CONFIG", self.path("config/berth/config.toml"))
             .env("BERTH_RUNTIME_DIR", self.path("runtime"))
             .env_remove("BERTH_BYPASS")
@@ -121,6 +131,15 @@ impl Fixture {
         let mut out = BTreeMap::new();
         walk(&self.root, &mut out);
         out
+    }
+
+    /// Creates a T3 Code Antigravity profile with a `config` directory, as T3 Code lays it out,
+    /// and returns its path relative to the fixture.
+    fn profile(&self, hash: &str) -> String {
+        let profile = format!("t3/userdata/providers/antigravity/{hash}");
+        self.write(&format!("{profile}/config/mcp_config.json"), "{}\n");
+        self.write(&format!("{profile}/antigravity-acp/settings.json"), "{}\n");
+        profile
     }
 
     fn backups(&self, dir: &str) -> Vec<String> {
@@ -779,14 +798,31 @@ fn the_defaults_lie_under_home() {
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("CODEX_HOME")
+            .env_remove("GEMINI_HOME")
+            .env_remove("T3CODE_HOME")
             .env("BERTH_CONFIG", f.path("config/berth/config.toml"))
             .env("BERTH_RUNTIME_DIR", f.path("runtime"))
             .output()
             .unwrap()
     };
+    fs::create_dir_all(home.join(".gemini")).unwrap();
+    let profile = home.join(".t3/userdata/providers/antigravity/0abc");
+    fs::create_dir_all(profile.join("config")).unwrap();
     let out = run(&["install", "--no-codex"]);
     assert_ok(&out);
     assert!(home.join(".local/bin/berth").is_file());
+    for dir in [home.join(".gemini"), profile.clone()] {
+        let hooks: Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("config/hooks.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            hooks["berth"]["SessionStart"][0]["command"],
+            format!(
+                "{} hook antigravity",
+                home.join(".local/bin/berth").display()
+            )
+        );
+    }
     let settings: Value =
         serde_json::from_str(&fs::read_to_string(home.join(".claude/settings.json")).unwrap())
             .unwrap();
@@ -805,6 +841,10 @@ fn the_defaults_lie_under_home() {
         fs::read_to_string(home.join(".claude/settings.json")).unwrap(),
         "{\n  \"hooks\": {}\n}\n"
     );
+    assert_eq!(
+        fs::read_to_string(profile.join("config/hooks.json")).unwrap(),
+        "{}\n"
+    );
 }
 
 #[test]
@@ -815,6 +855,8 @@ fn usage_errors_exit_2_and_change_nothing() {
         vec!["install", "--bogus"],
         vec!["uninstall", "--config", "x"],
         vec!["install", "--bin-dir="],
+        vec!["install", "--no-antigravity=1"],
+        vec!["uninstall", "--t3-dir"],
     ] {
         // Should the parser ever accept these, the defaults still point into the fixture.
         let out = Command::new(BERTH)
@@ -823,6 +865,8 @@ fn usage_errors_exit_2_and_change_nothing() {
             .env("XDG_CONFIG_HOME", f.path("config"))
             .env("CLAUDE_CONFIG_DIR", f.path("claude"))
             .env("CODEX_HOME", f.path("codex"))
+            .env("GEMINI_HOME", f.path("gemini"))
+            .env("T3CODE_HOME", f.path("t3"))
             .env("PATH", "/usr/bin:/bin")
             .output()
             .unwrap();
@@ -830,4 +874,280 @@ fn usage_errors_exit_2_and_change_nothing() {
         assert!(stderr(&out).starts_with("berth: "), "{args:?}");
     }
     assert_eq!(f.snapshot(), before);
+}
+
+fn agy_hooks(f: &Fixture, dir: &str) -> Value {
+    f.json(&format!("{dir}/config/hooks.json"))
+}
+
+/// berth's named hook as `install` writes it.
+fn berth_agy_entry(f: &Fixture) -> Value {
+    let command = berth_command(f, "antigravity");
+    serde_json::json!({
+        "PreToolUse": [{"matcher": "run_command",
+                        "hooks": [{"type": "command", "command": command, "timeout": 10}]}],
+        "SessionStart": [{"type": "command", "command": command, "timeout": 10}],
+    })
+}
+
+#[test]
+fn antigravity_hooks_go_into_the_gemini_dir_and_every_t3_profile() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.path("gemini")).unwrap();
+    let a = f.profile("aa11");
+    let b = f.profile("bb22");
+    // A profile folder without `config` is not one that agy has used.
+    fs::create_dir_all(f.path("t3/userdata/providers/antigravity/cc33/antigravity-acp")).unwrap();
+    let out = f.run(&["install", "--no-claude", "--no-codex"]);
+    assert_ok(&out);
+    let text = stdout(&out);
+    for dir in ["gemini", a.as_str(), b.as_str()] {
+        assert_eq!(
+            agy_hooks(&f, dir),
+            serde_json::json!({"berth": berth_agy_entry(&f)})
+        );
+        let mode = fs::metadata(f.path(&format!("{dir}/config/hooks.json")))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "{dir}");
+        assert!(
+            text.contains(&format!(
+                "antigravity create   {}",
+                f.path(&format!("{dir}/config/hooks.json")).display()
+            )),
+            "{text}"
+        );
+    }
+    assert!(
+        !f.path("t3/userdata/providers/antigravity/cc33/config")
+            .exists()
+    );
+    assert!(
+        text.contains(&format!("(creates {})", f.path("gemini/config").display())),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "check   ok       berth hook antigravity: `cargo build` becomes `{} cargo build` \
+             (decision ask); SessionStart injects the explanation",
+            f.path("bin/berth").display()
+        )),
+        "{text}"
+    );
+
+    let before = f.snapshot();
+    let again = f.run(&["install", "--no-claude", "--no-codex"]);
+    assert_ok(&again);
+    assert_eq!(f.snapshot(), before);
+    assert!(
+        stdout(&again).contains("antigravity keep"),
+        "{}",
+        stdout(&again)
+    );
+
+    let out = f.run(&["uninstall", "--no-claude", "--no-codex"]);
+    assert_ok(&out);
+    for dir in ["gemini", a.as_str(), b.as_str()] {
+        assert_eq!(f.read(&format!("{dir}/config/hooks.json")), "{}\n", "{dir}");
+    }
+    assert!(!f.path("bin/berth").exists());
+}
+
+#[test]
+fn antigravity_keeps_other_named_hooks_and_comes_back_byte_for_byte() {
+    let f = Fixture::new();
+    let profile = f.profile("aa11");
+    let original = r#"{
+  "lint-checker": {
+    "PostToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./scripts/lint.sh",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
+  "safety-gate": {
+    "enabled": false,
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "command": "./scripts/safety-check.sh"
+          }
+        ]
+      }
+    ]
+  }
+}
+"#;
+    let file = format!("{profile}/config/hooks.json");
+    f.write(&file, original);
+    let before = f.snapshot();
+    let dry = f.run(&["install", "--dry-run", "--no-claude", "--no-codex"]);
+    assert_ok(&dry);
+    assert_eq!(f.snapshot(), before);
+    let text = stdout(&dry);
+    assert!(text.contains("+  \"berth\": {"), "{text}");
+    assert!(
+        text.contains("+        \"matcher\": \"run_command\","),
+        "{text}"
+    );
+
+    assert_ok(&f.run(&["install", "--no-claude", "--no-codex"]));
+    let installed = f.json(&file);
+    let keys: Vec<&str> = installed
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(keys, ["lint-checker", "safety-gate", "berth"]);
+    assert_eq!(installed["berth"], berth_agy_entry(&f));
+    let backups = f.backups(&format!("{profile}/config"));
+    assert_eq!(backups.len(), 1);
+    assert_eq!(
+        f.read(&format!("{profile}/config/{}", backups[0])),
+        original
+    );
+
+    assert_ok(&f.run(&["uninstall", "--no-claude", "--no-codex"]));
+    assert_eq!(f.read(&file), original);
+}
+
+#[test]
+fn an_older_antigravity_entry_gets_the_new_path() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.path("gemini")).unwrap();
+    let mut old = berth_agy_entry(&f);
+    old["PreToolUse"][0]["hooks"][0]["command"] = "/old/berth hook antigravity".into();
+    old["SessionStart"][0]["command"] = "/old/berth hook antigravity".into();
+    f.write(
+        "gemini/config/hooks.json",
+        &serde_json::to_string_pretty(&serde_json::json!({"berth": old})).unwrap(),
+    );
+    let out = f.run(&["install", "--no-claude", "--no-codex"]);
+    assert_ok(&out);
+    assert_eq!(
+        agy_hooks(&f, "gemini"),
+        serde_json::json!({"berth": berth_agy_entry(&f)})
+    );
+    assert!(
+        stdout(&out).contains("-        \"command\": \"/old/berth hook antigravity\","),
+        "{}",
+        stdout(&out)
+    );
+}
+
+#[test]
+fn a_berth_hook_of_someone_else_is_left_alone_and_reported() {
+    let f = Fixture::new();
+    let foreign = "{\n  \"berth\": {\n    \"Stop\": [\n      {\n        \"command\": \"notify-berth-crew\"\n      }\n    ]\n  }\n}\n";
+    f.write("gemini/config/hooks.json", foreign);
+    let profile = f.profile("aa11");
+    let out = f.run(&["install", "--no-claude", "--no-codex"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains(&format!(
+            "berth: antigravity: {}: a hook named `berth` that does not run `berth hook \
+             antigravity` is already there; rename or remove it; left unchanged",
+            f.path("gemini/config/hooks.json").display()
+        )),
+        "{err}"
+    );
+    assert_eq!(f.read("gemini/config/hooks.json"), foreign);
+    assert_eq!(
+        agy_hooks(&f, &profile),
+        serde_json::json!({"berth": berth_agy_entry(&f)}),
+        "the other target is installed"
+    );
+    let out = f.run(&["uninstall", "--no-claude", "--no-codex"]);
+    assert_ok(&out);
+    assert_eq!(f.read("gemini/config/hooks.json"), foreign);
+    assert_eq!(f.read(&format!("{profile}/config/hooks.json")), "{}\n");
+}
+
+#[test]
+fn without_a_gemini_dir_or_profiles_antigravity_is_skipped_without_error() {
+    let f = Fixture::new();
+    let out = f.run(&["install", "--no-claude", "--no-codex"]);
+    assert_ok(&out);
+    let text = stdout(&out);
+    assert!(
+        text.contains(&format!(
+            "antigravity skip     {} (no such directory)",
+            f.path("gemini").display()
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "antigravity none     {} (no T3 Code profile)",
+            f.path("t3/userdata/providers/antigravity").display()
+        )),
+        "{text}"
+    );
+    assert!(!f.path("gemini").exists());
+    assert!(!text.contains("berth hook antigravity"), "{text}");
+    let out = f.run(&["uninstall", "--no-claude", "--no-codex"]);
+    assert_ok(&out);
+    assert!(!f.path("gemini").exists());
+
+    let out = f.run(&["install", "--no-claude", "--no-codex", "--no-antigravity"]);
+    assert_ok(&out);
+    assert!(stdout(&out).contains("antigravity skip     --no-antigravity"));
+}
+
+#[test]
+fn a_gemini_dir_that_is_a_t3_profile_is_one_file() {
+    let f = Fixture::new();
+    let profile = f.profile("aa11");
+    std::os::unix::fs::symlink(f.path(&profile), f.path("linked")).unwrap();
+    for gemini in [profile.as_str(), "linked"] {
+        let gemini_dir = f.path(gemini);
+        let out = f.run(&[
+            "install",
+            "--dry-run",
+            "--no-claude",
+            "--no-codex",
+            "--gemini-dir",
+            gemini_dir.to_str().unwrap(),
+        ]);
+        assert_ok(&out);
+        let text = stdout(&out);
+        assert_eq!(text.matches("antigravity create").count(), 1, "{text}");
+    }
+}
+
+#[test]
+fn an_antigravity_hooks_file_that_is_a_symlink_is_changed_where_it_points() {
+    let f = Fixture::new();
+    let profile = f.profile("aa11");
+    f.write("dotfiles/hooks.json", "{}\n");
+    std::os::unix::fs::symlink(
+        f.path("dotfiles/hooks.json"),
+        f.path(&format!("{profile}/config/hooks.json")),
+    )
+    .unwrap();
+    assert_ok(&f.run(&["install", "--no-claude", "--no-codex"]));
+    assert!(
+        fs::symlink_metadata(f.path(&format!("{profile}/config/hooks.json")))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        f.json("dotfiles/hooks.json"),
+        serde_json::json!({"berth": berth_agy_entry(&f)})
+    );
+    assert_ok(&f.run(&["uninstall", "--no-claude", "--no-codex"]));
+    assert_eq!(f.read("dotfiles/hooks.json"), "{}\n");
 }

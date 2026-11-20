@@ -3,9 +3,10 @@
 //!
 //! The JSON hook files are parsed and written back in their own indentation with the key order
 //! kept, so a file in the form the harness writes (two spaces, trailing newline) changes only in
-//! the `PreToolUse` array. Codex's `config.toml` is edited as text, line by line, because it is a
-//! hand-edited file whose comments and layout must stay; every such edit is checked by parsing
-//! the result, which must equal the old file plus exactly the intended change.
+//! the `PreToolUse` array, or, in Antigravity's `hooks.json`, in berth's own named hook. Codex's
+//! `config.toml` is edited as text, line by line, because it is a hand-edited file whose comments
+//! and layout must stay; every such edit is checked by parsing the result, which must equal the
+//! old file plus exactly the intended change.
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -154,6 +155,133 @@ pub fn remove_hook(old: &str, harness: &str) -> Result<Option<Removed>, String> 
     }
     removed.text = Style::of(old).render(&doc)?;
     Ok(Some(removed))
+}
+
+/// The key of berth's named hook in an Antigravity `hooks.json`, whose top-level keys are hook
+/// names.
+pub const ANTIGRAVITY_NAME: &str = "berth";
+
+/// Events whose lists hold groups (`matcher` and `hooks`); the other events list handlers
+/// directly.
+const GROUPED_EVENTS: [&str; 2] = ["PreToolUse", "PostToolUse"];
+
+/// Adds the named hook `berth` to an Antigravity `hooks.json` (`None`: the file does not exist
+/// yet), with a `PreToolUse` group for `run_command` and a `SessionStart` handler, or points the
+/// handlers of the `berth` hook that is already there at `command` and adds the event it lacks.
+/// A `berth` hook that does not run `berth hook antigravity` is someone else's and an error.
+pub fn add_antigravity_hook(old: Option<&str>, command: &str) -> Result<String, String> {
+    let (mut doc, style) = match old {
+        Some(text) => (parse(text)?, Style::of(text)),
+        None => (json!({}), Style::default()),
+    };
+    let before = doc.clone();
+    let root = doc
+        .as_object_mut()
+        .ok_or("the top level is not a JSON object")?;
+    let handler = || json!({"type": "command", "command": command, "timeout": HOOK_TIMEOUT_SECS});
+    let group = || json!({"matcher": "run_command", "hooks": [handler()]});
+    let Some(entry) = root.get_mut(ANTIGRAVITY_NAME) else {
+        root.insert(
+            ANTIGRAVITY_NAME.into(),
+            json!({"PreToolUse": [group()], "SessionStart": [handler()]}),
+        );
+        return style.render(&doc);
+    };
+    let not_ours = "a hook named `berth` that does not run `berth hook antigravity` is already \
+                    there; rename or remove it";
+    let entry = entry.as_object_mut().ok_or(not_ours)?;
+    let mut found = Vec::new();
+    for_each_handler(entry, &mut |event, handler| {
+        if berth_handler(handler, "antigravity") {
+            handler["command"] = command.into();
+            found.push(event.to_string());
+        }
+    });
+    if found.is_empty() {
+        return Err(not_ours.into());
+    }
+    for (event, item) in [("PreToolUse", group()), ("SessionStart", handler())] {
+        if found.iter().any(|f| f == event) {
+            continue;
+        }
+        entry
+            .entry(event)
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .ok_or_else(|| format!("`berth.{event}` is not a JSON array"))?
+            .push(item);
+    }
+    match old {
+        Some(text) if doc == before => Ok(text.to_string()),
+        _ => style.render(&doc),
+    }
+}
+
+/// Removes berth's handlers from the named hook `berth` of an Antigravity `hooks.json`, and the
+/// hook itself when nothing but `enabled` is left in it. `None` when there is no such hook.
+pub fn remove_antigravity_hook(old: &str) -> Result<Option<String>, String> {
+    let mut doc = parse(old)?;
+    let root = doc
+        .as_object_mut()
+        .ok_or("the top level is not a JSON object")?;
+    let Some(entry) = root
+        .get_mut(ANTIGRAVITY_NAME)
+        .and_then(Value::as_object_mut)
+    else {
+        return Ok(None);
+    };
+    let mut ours = false;
+    for_each_handler(entry, &mut |_, handler| {
+        ours |= berth_handler(handler, "antigravity");
+    });
+    if !ours {
+        return Ok(None);
+    }
+    let keep = |handler: &Value| !berth_handler(handler, "antigravity");
+    entry.retain(|event, list| {
+        let Some(items) = list.as_array_mut() else {
+            return true;
+        };
+        let before = items.len();
+        if GROUPED_EVENTS.contains(&event.as_str()) {
+            items.retain_mut(|group| {
+                let Some(handlers) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
+                    return true;
+                };
+                let had = handlers.len();
+                handlers.retain(keep);
+                handlers.len() == had || !handlers.is_empty()
+            });
+        } else {
+            items.retain(keep);
+        }
+        items.len() == before || !items.is_empty()
+    });
+    if entry.keys().all(|k| k == "enabled") {
+        root.shift_remove(ANTIGRAVITY_NAME);
+    }
+    Style::of(old).render(&doc).map(Some)
+}
+
+/// Calls `f` with the event and each handler of a named Antigravity hook.
+fn for_each_handler(
+    entry: &mut serde_json::Map<String, Value>,
+    f: &mut dyn FnMut(&str, &mut Value),
+) {
+    for (event, list) in entry.iter_mut() {
+        let Some(items) = list.as_array_mut() else {
+            continue;
+        };
+        for item in items {
+            if !GROUPED_EVENTS.contains(&event.as_str()) {
+                f(event, item);
+            } else if let Some(handlers) = item.get_mut("hooks").and_then(Value::as_array_mut) {
+                for handler in handlers {
+                    f(event, handler);
+                }
+            }
+        }
+    }
 }
 
 fn berth_handler(handler: &Value, harness: &str) -> bool {
@@ -665,6 +793,82 @@ mod tests {
         );
         assert_eq!(remove_hook(&removed.text, "codex").unwrap(), None);
         assert_eq!(remove_hook("{}", "codex").unwrap(), None);
+    }
+
+    const AGY: &str = "/h/.local/bin/berth hook antigravity";
+
+    /// A `hooks.json` with another named hook, in the two-space form with a trailing newline.
+    const AGY_FILE: &str = "{\n  \"lint\": {\n    \"PostToolUse\": [\n      {\n        \"matcher\": \"run_command\",\n        \"hooks\": [\n          {\n            \"command\": \"./lint.sh\"\n          }\n        ]\n      }\n    ]\n  }\n}\n";
+
+    #[test]
+    fn adds_the_named_antigravity_hook_after_the_others_and_removes_it_byte_for_byte() {
+        let new = add_antigravity_hook(Some(AGY_FILE), AGY).unwrap();
+        let doc: Value = serde_json::from_str(&new).unwrap();
+        let keys: Vec<&String> = doc.as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["lint", "berth"]);
+        assert_eq!(
+            doc["berth"],
+            json!({
+                "PreToolUse": [{"matcher": "run_command",
+                                "hooks": [{"type": "command", "command": AGY, "timeout": 10}]}],
+                "SessionStart": [{"type": "command", "command": AGY, "timeout": 10}],
+            })
+        );
+        assert!(new.starts_with(&AGY_FILE[..AGY_FILE.len() - 3]), "{new}");
+        assert_eq!(add_antigravity_hook(Some(&new), AGY).unwrap(), new);
+        assert_eq!(remove_antigravity_hook(&new).unwrap().unwrap(), AGY_FILE);
+        assert_eq!(remove_antigravity_hook(AGY_FILE).unwrap(), None);
+    }
+
+    #[test]
+    fn creates_an_antigravity_file_and_leaves_an_empty_object_behind() {
+        let new = add_antigravity_hook(None, AGY).unwrap();
+        assert!(
+            new.starts_with("{\n  \"berth\": {\n    \"PreToolUse\": ["),
+            "{new}"
+        );
+        assert_eq!(remove_antigravity_hook(&new).unwrap().unwrap(), "{}\n");
+    }
+
+    #[test]
+    fn updates_an_older_antigravity_entry_in_place_and_completes_it() {
+        let old = r#"{"berth": {"enabled": false, "PreToolUse": [{"matcher": "run_command", "hooks": [{"command": "audit"}, {"command": "/old/berth hook antigravity", "timeout": 5}]}]}}"#;
+        let new: Value =
+            serde_json::from_str(&add_antigravity_hook(Some(old), AGY).unwrap()).unwrap();
+        let entry = &new["berth"];
+        assert_eq!(entry["enabled"], false);
+        let handlers = &entry["PreToolUse"][0]["hooks"];
+        assert_eq!(handlers[0]["command"], "audit");
+        assert_eq!(handlers[1]["command"], AGY);
+        assert_eq!(handlers[1]["timeout"], 5);
+        assert_eq!(entry["PreToolUse"].as_array().unwrap().len(), 1);
+        assert_eq!(entry["SessionStart"][0]["command"], AGY);
+        // The handler someone added to berth's hook stays when berth's own handlers go.
+        let removed: Value =
+            serde_json::from_str(&remove_antigravity_hook(&new.to_string()).unwrap().unwrap())
+                .unwrap();
+        assert_eq!(
+            removed,
+            json!({"berth": {"enabled": false, "PreToolUse": [
+                {"matcher": "run_command", "hooks": [{"command": "audit"}]}]}})
+        );
+    }
+
+    #[test]
+    fn refuses_a_berth_hook_of_someone_else_and_files_of_another_shape() {
+        let foreign = r#"{"berth": {"PreToolUse": [{"matcher": "*", "hooks": [{"command": "berth-audit"}]}]}}"#;
+        let err = add_antigravity_hook(Some(foreign), AGY).unwrap_err();
+        assert!(
+            err.contains("does not run `berth hook antigravity`"),
+            "{err}"
+        );
+        assert!(add_antigravity_hook(Some(r#"{"berth": true}"#), AGY).is_err());
+        assert!(add_antigravity_hook(Some(r#"{"berth": {}}"#), AGY).is_err());
+        assert_eq!(remove_antigravity_hook(foreign).unwrap(), None);
+        assert!(add_antigravity_hook(Some("[]"), AGY).is_err());
+        assert!(add_antigravity_hook(Some("{"), AGY).is_err());
+        let bad_list = r#"{"berth": {"PreToolUse": [{"hooks": [{"command": "berth hook antigravity"}]}], "SessionStart": {}}}"#;
+        assert!(add_antigravity_hook(Some(bad_list), AGY).is_err());
     }
 
     const STALE: &str = "model = \"m\"\n# trust\n[hooks.state]\n\n[hooks.state.\"/c/hooks.json:pre_tool_use:0:0\"]\ntrusted_hash = \"sha256:old\"\n\n[hooks.state.\"/c/hooks.json:stop:0:0\"]\ntrusted_hash = \"sha256:s\"\n\n[projects.\"/p\"]\ntrust_level = \"trusted\"\n";

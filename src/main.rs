@@ -15,7 +15,8 @@ use std::process::ExitCode;
 const USAGE: &str = "\
 usage: berth [-x|--exclusive] [--no-cache] [--] <command> [args...]
                                      run a heavy command in a slot
-       berth hook <claude|codex>     PreToolUse hook: JSON on stdin and stdout
+       berth hook <claude|codex|antigravity>
+                                     agent hook: an event as JSON on stdin, the answer on stdout
        berth status                  show slots and queue
        berth install|uninstall [--dry-run] [options]
                                      put berth into the user's configuration

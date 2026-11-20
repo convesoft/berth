@@ -1,7 +1,7 @@
 //! `berth install` and `berth uninstall`: put berth into the user-level configuration of this
-//! machine (the binary, the configuration file, the Claude Code and Codex hooks) and take it out
-//! again. Each run prints its plan first, with a diff for every file it changes; `--dry-run`
-//! stops there. README.md, "Installing", describes the steps.
+//! machine (the binary, the configuration file, the Claude Code, Codex and Antigravity hooks) and
+//! take it out again. Each run prints its plan first, with a diff for every file it changes;
+//! `--dry-run` stops there. README.md, "Installing", describes the steps.
 
 mod codex;
 mod diff;
@@ -18,9 +18,11 @@ use std::process::{Command, ExitCode, Stdio};
 
 const USAGE: &str = "\
 usage: berth install [--dry-run] [--bin-dir DIR] [--config-dir DIR] [--config FILE]
-                     [--claude-dir DIR] [--codex-home DIR] [--no-claude] [--no-codex]
+                     [--claude-dir DIR] [--codex-home DIR] [--gemini-dir DIR] [--t3-dir DIR]
+                     [--no-claude] [--no-codex] [--no-antigravity]
        berth uninstall [--dry-run] [--bin-dir DIR] [--config-dir DIR]
-                       [--claude-dir DIR] [--codex-home DIR] [--no-claude] [--no-codex]";
+                       [--claude-dir DIR] [--codex-home DIR] [--gemini-dir DIR] [--t3-dir DIR]
+                       [--no-claude] [--no-codex] [--no-antigravity]";
 
 /// Output that cannot be written (a closed pipe) is dropped: it must not stop a run halfway.
 macro_rules! out {
@@ -50,8 +52,13 @@ struct Options {
     config: Option<PathBuf>,
     claude_dir: PathBuf,
     codex_home: PathBuf,
+    /// Antigravity's own configuration directory, as `agy --gemini-dir` takes it.
+    gemini_dir: PathBuf,
+    /// T3 Code's home, whose Antigravity profiles are configuration directories of their own.
+    t3_dir: PathBuf,
     claude: bool,
     codex: bool,
+    antigravity: bool,
 }
 
 enum Parsed {
@@ -81,7 +88,7 @@ pub fn install(args: &[String]) -> ExitCode {
     let binary = plan_binary(&bin, &mut run);
     let config = plan_config(&o, &mut run);
     let hooks_allowed = binary.is_some();
-    if !hooks_allowed && (o.claude || o.codex) {
+    if !hooks_allowed && (o.claude || o.codex || o.antigravity) {
         run.problem(
             "hooks",
             "skipped: they would name a berth that is not installed".into(),
@@ -90,19 +97,29 @@ pub fn install(args: &[String]) -> ExitCode {
     let claude = match (o.claude, hooks_allowed) {
         (false, _) => skip("claude", "--no-claude"),
         (true, false) => None,
-        (true, true) => plan_hook_file(
-            "claude",
-            &o.claude_dir.join("settings.json"),
-            "claude",
-            &hook_command(&bin, "claude"),
-            &mut run,
-        )
-        .inspect(FileChange::show),
+        (true, true) => {
+            let command = hook_command(&bin, "claude");
+            plan_hook_file(
+                "claude",
+                &o.claude_dir.join("settings.json"),
+                |old| edit::add_hook(old, "claude", &command),
+                &mut run,
+            )
+            .inspect(FileChange::show)
+        }
     };
     let codex = match (o.codex, hooks_allowed) {
         (false, _) => skip("codex", "--no-codex"),
         (true, false) => None,
         (true, true) => plan_codex(&o, &bin, &scratch, &mut run),
+    };
+    let antigravity = match (o.antigravity, hooks_allowed) {
+        (false, _) => {
+            skip::<()>("antigravity", "--no-antigravity");
+            Vec::new()
+        }
+        (true, false) => Vec::new(),
+        (true, true) => plan_antigravity(&o, &bin, &mut run),
     };
     if o.dry_run {
         return run.finish(
@@ -116,7 +133,7 @@ pub fn install(args: &[String]) -> ExitCode {
         c.apply(&mut run);
     }
     if !binary_ready {
-        if claude.is_some() || codex.is_some() {
+        if claude.is_some() || codex.is_some() || !antigravity.is_empty() {
             run.problem(
                 "hooks",
                 "not installed, because the binary is not in place".into(),
@@ -130,6 +147,13 @@ pub fn install(args: &[String]) -> ExitCode {
     }
     if codex.is_some_and(|c| apply_codex(c, &o, &scratch, &mut run)) {
         harnesses.push("codex");
+    }
+    let mut antigravity_written = false;
+    for change in &antigravity {
+        antigravity_written |= change.apply(&mut run);
+    }
+    if antigravity_written {
+        harnesses.push("antigravity");
     }
     out!("checks:");
     checks(&o, &bin, &harnesses, &scratch, &mut run);
@@ -148,6 +172,9 @@ pub fn install(args: &[String]) -> ExitCode {
              resumed from now on; threads it already has open run without it until it restarts",
         );
     }
+    if harnesses.contains(&"antigravity") {
+        say("note", "", ANTIGRAVITY_NOTE);
+    }
     run.finish("berth is installed", "the installation is incomplete")
 }
 
@@ -165,8 +192,9 @@ pub fn uninstall(args: &[String]) -> ExitCode {
     let mut changes: Vec<FileChange> = Vec::new();
     if o.claude {
         let settings = o.claude_dir.join("settings.json");
-        changes.extend(plan_unhook("claude", &settings, "claude", &mut run).map(|c| c.0));
-        changes.iter().for_each(FileChange::show);
+        let remove = |old: &str| edit::remove_hook(old, "claude").map(|r| r.map(|r| r.text));
+        changes
+            .extend(plan_unhook("claude", &settings, remove, &mut run).inspect(FileChange::show));
     } else {
         skip::<()>("claude", "--no-claude");
     }
@@ -174,6 +202,19 @@ pub fn uninstall(args: &[String]) -> ExitCode {
         changes.extend(plan_codex_removal(&o, &mut run));
     } else {
         skip::<()>("codex", "--no-codex");
+    }
+    if o.antigravity {
+        for file in antigravity_targets(&o, false, &mut run) {
+            let change = plan_unhook(
+                "antigravity",
+                &file,
+                edit::remove_antigravity_hook,
+                &mut run,
+            );
+            changes.extend(change.inspect(FileChange::show));
+        }
+    } else {
+        skip::<()>("antigravity", "--no-antigravity");
     }
     let binary = plan_binary_removal(&o.bin_dir.join("berth"), &mut run);
     say(
@@ -229,9 +270,10 @@ fn options(args: &[String], install: bool) -> Result<Options, ExitCode> {
 }
 
 fn parse(args: &[String], install: bool) -> Result<Parsed, String> {
-    let (mut dry_run, mut claude, mut codex) = (false, true, true);
+    let (mut dry_run, mut claude, mut codex, mut antigravity) = (false, true, true, true);
     let (mut bin, mut config_dir, mut config, mut claude_dir, mut codex_home) =
         (None, None, None, None, None);
+    let (mut gemini_dir, mut t3_dir) = (None, None);
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let (name, inline) = match arg.split_once('=') {
@@ -240,14 +282,15 @@ fn parse(args: &[String], install: bool) -> Result<Parsed, String> {
         };
         let slot: &mut Option<PathBuf> = match name {
             "-h" | "--help" => return Ok(Parsed::Help),
-            "--dry-run" | "--no-claude" | "--no-codex" => {
+            "--dry-run" | "--no-claude" | "--no-codex" | "--no-antigravity" => {
                 if inline.is_some() {
                     return Err(format!("{name} takes no value"));
                 }
                 match name {
                     "--dry-run" => dry_run = true,
                     "--no-claude" => claude = false,
-                    _ => codex = false,
+                    "--no-codex" => codex = false,
+                    _ => antigravity = false,
                 }
                 continue;
             }
@@ -256,6 +299,8 @@ fn parse(args: &[String], install: bool) -> Result<Parsed, String> {
             "--config" if install => &mut config,
             "--claude-dir" => &mut claude_dir,
             "--codex-home" => &mut codex_home,
+            "--gemini-dir" => &mut gemini_dir,
+            "--t3-dir" => &mut t3_dir,
             _ => return Err(format!("unknown argument `{arg}`")),
         };
         let value = match inline {
@@ -282,6 +327,9 @@ fn parse(args: &[String], install: bool) -> Result<Parsed, String> {
     )?;
     let codex_home =
         codex_home.map_or_else(|| default("CODEX_HOME", ".codex", "--codex-home"), Ok)?;
+    let gemini_dir =
+        gemini_dir.map_or_else(|| default("GEMINI_HOME", ".gemini", "--gemini-dir"), Ok)?;
+    let t3_dir = t3_dir.map_or_else(|| default("T3CODE_HOME", ".t3", "--t3-dir"), Ok)?;
     let abs = |p: PathBuf| std::path::absolute(&p).map_err(|e| format!("{}: {e}", p.display()));
     Ok(Parsed::Run(Options {
         dry_run,
@@ -290,8 +338,11 @@ fn parse(args: &[String], install: bool) -> Result<Parsed, String> {
         config: config.map(abs).transpose()?,
         claude_dir: abs(claude_dir)?,
         codex_home: abs(codex_home)?,
+        gemini_dir: abs(gemini_dir)?,
+        t3_dir: abs(t3_dir)?,
         claude,
         codex,
+        antigravity,
     }))
 }
 
@@ -722,11 +773,11 @@ fn hook_command(bin: &Path, harness: &str) -> String {
     format!("{quoted} hook {harness}")
 }
 
+/// Plans the change `edit` makes to a JSON hook file, from its old text (`None`: no file yet).
 fn plan_hook_file(
     label: &'static str,
     file: &Path,
-    harness: &str,
-    command: &str,
+    edit: impl FnOnce(Option<&str>) -> Result<String, String>,
     run: &mut Run,
 ) -> Option<FileChange> {
     let path = real_path(file);
@@ -737,7 +788,7 @@ fn plan_hook_file(
             return None;
         }
     };
-    match edit::add_hook(old.as_deref(), harness, command) {
+    match edit(old.as_deref()) {
         Ok(new) => Some(FileChange::new(
             label,
             path,
@@ -752,12 +803,14 @@ fn plan_hook_file(
     }
 }
 
+/// Plans the removal of berth's hook from a JSON hook file: `remove` gives the new text, or
+/// `None` when there is no berth hook in it.
 fn plan_unhook(
     label: &'static str,
     file: &Path,
-    harness: &str,
+    remove: impl FnOnce(&str) -> Result<Option<String>, String>,
     run: &mut Run,
-) -> Option<(FileChange, edit::Removed)> {
+) -> Option<FileChange> {
     let path = real_path(file);
     let old = match read_text(&path) {
         Ok(Some(old)) => old,
@@ -770,12 +823,14 @@ fn plan_unhook(
             return None;
         }
     };
-    match edit::remove_hook(&old, harness) {
-        Ok(Some(removed)) => {
-            let new = removed.text.clone().into_bytes();
-            let change = FileChange::new(label, path, Some(old.into_bytes()), Some(new), 0o600);
-            Some((change, removed))
-        }
+    match remove(&old) {
+        Ok(Some(new)) => Some(FileChange::new(
+            label,
+            path,
+            Some(old.into_bytes()),
+            Some(new.into_bytes()),
+            0o600,
+        )),
         Ok(None) => {
             say(
                 label,
@@ -806,8 +861,7 @@ fn plan_codex(o: &Options, bin: &Path, scratch: &Scratch, run: &mut Run) -> Opti
     let hooks = plan_hook_file(
         "codex",
         &o.codex_home.join("hooks.json"),
-        "codex",
-        &command,
+        |old| edit::add_hook(old, "codex", &command),
         run,
     )?;
     let planned = hooks.new.as_deref().unwrap_or_default();
@@ -1008,7 +1062,14 @@ fn apply_codex(plan: CodexPlan, o: &Options, scratch: &Scratch, run: &mut Run) -
 
 fn plan_codex_removal(o: &Options, run: &mut Run) -> Vec<FileChange> {
     let file = o.codex_home.join("hooks.json");
-    let Some((change, removed)) = plan_unhook("codex", &file, "codex", run) else {
+    let mut removed = edit::Removed::default();
+    let remove = |old: &str| {
+        Ok(edit::remove_hook(old, "codex")?.map(|r| {
+            removed = r;
+            removed.text.clone()
+        }))
+    };
+    let Some(change) = plan_unhook("codex", &file, remove, run) else {
         return Vec::new();
     };
     change.show();
@@ -1043,6 +1104,90 @@ fn plan_codex_removal(o: &Options, run: &mut Run) -> Vec<FileChange> {
     }
     changes
 }
+
+/// The `hooks.json` files Antigravity reads. `agy` reads only `<gemini dir>/config/hooks.json`:
+/// that of its own directory when started by hand, that of a T3 Code profile when T3 Code starts
+/// it with `--gemini-dir <profile>`. T3 Code makes a new profile when its provider settings
+/// change, so the profiles are looked up on every run. `install` creates no gemini directory:
+/// without one, Antigravity is not set up for the user.
+fn antigravity_targets(o: &Options, install: bool, run: &mut Run) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    if install && !o.gemini_dir.is_dir() {
+        say(
+            "antigravity",
+            "skip",
+            format!("{} (no such directory)", o.gemini_dir.display()),
+        );
+    } else {
+        files.push(o.gemini_dir.join("config").join("hooks.json"));
+    }
+    let profiles = o.t3_dir.join("userdata/providers/antigravity");
+    let none = || {
+        say(
+            "antigravity",
+            "none",
+            format!("{} (no T3 Code profile)", profiles.display()),
+        )
+    };
+    match fs::read_dir(&profiles) {
+        Ok(entries) => {
+            let mut found: Vec<PathBuf> = entries
+                .flatten()
+                .map(|entry| entry.path().join("config"))
+                .filter(|config| config.is_dir())
+                .map(|config| config.join("hooks.json"))
+                .collect();
+            found.sort();
+            if found.is_empty() {
+                none();
+            }
+            files.extend(found);
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => none(),
+        Err(e) => run.problem("antigravity", format!("{}: {e}", profiles.display())),
+    }
+    // A gemini directory that is itself a T3 Code profile, or a link to one, is one file.
+    let mut seen = Vec::new();
+    files.retain(|file| {
+        let id = identity(file);
+        let first = !seen.contains(&id);
+        seen.push(id);
+        first
+    });
+    files
+}
+
+/// The file a path leads to, also when the file does not exist yet but its directory does.
+fn identity(path: &Path) -> PathBuf {
+    if let Ok(real) = fs::canonicalize(path) {
+        return real;
+    }
+    match (path.parent().map(fs::canonicalize), path.file_name()) {
+        (Some(Ok(dir)), Some(name)) => dir.join(name),
+        _ => path.into(),
+    }
+}
+
+fn plan_antigravity(o: &Options, bin: &Path, run: &mut Run) -> Vec<FileChange> {
+    let command = hook_command(bin, "antigravity");
+    let mut changes = Vec::new();
+    for file in antigravity_targets(o, true, run) {
+        let add = |old: Option<&str>| edit::add_antigravity_hook(old, &command);
+        let Some(mut change) = plan_hook_file("antigravity", &file, add, run) else {
+            continue;
+        };
+        if let Some(dir) = change.path.parent().filter(|dir| !dir.exists()) {
+            change.note = format!("creates {}", dir.display());
+        }
+        change.show();
+        changes.push(change);
+    }
+    changes
+}
+
+const ANTIGRAVITY_NOTE: &str = "a running agy (T3 Code's) rewrites commands from its next \
+prompt on; conversations started from now on also get the explanation. A T3 Code profile created \
+later (when its Antigravity settings change) has no hook until `berth install` runs again";
 
 fn checks(o: &Options, bin: &Path, harnesses: &[&str], scratch: &Scratch, run: &mut Run) {
     let expected = format!("berth {}", env!("CARGO_PKG_VERSION"));
@@ -1099,18 +1244,15 @@ fn checks(o: &Options, bin: &Path, harnesses: &[&str], scratch: &Scratch, run: &
     }
     for harness in harnesses {
         match check_hook(bin, harness, &o.config_file, scratch) {
-            Ok(rewritten) => say(
-                "check",
-                "ok",
-                format!("berth hook {harness}: `cargo build` becomes `{rewritten}`"),
-            ),
+            Ok(result) => say("check", "ok", format!("berth hook {harness}: {result}")),
             Err(e) => run.problem("check", format!("berth hook {harness}: {e}")),
         }
     }
 }
 
 /// Pipes a `PreToolUse` event for `cargo build` into the installed hook, with the configuration
-/// it will use and a scratch runtime directory, and returns the rewritten command.
+/// it will use and a scratch runtime directory, and says what the hook made of it; for
+/// Antigravity also a `SessionStart` event, whose answer must inject the explanation.
 fn check_hook(
     bin: &Path,
     harness: &str,
@@ -1118,20 +1260,78 @@ fn check_hook(
     scratch: &Scratch,
 ) -> Result<String, String> {
     let cwd = scratch.dir("cwd")?;
-    let event = json!({
+    let cwd_text = cwd.to_string_lossy();
+    let silent = "no rewrite (the hook printed no answer)";
+    let hook = |event: Value| run_hook(bin, harness, config_file, scratch, &cwd, &event);
+    let became = |command: &str| format!("`cargo build` becomes `{command}`");
+    let rewritten = |command: &Value| {
+        command
+            .as_str()
+            .filter(|c| c.ends_with(" cargo build") && c.contains("berth"))
+            .map(str::to_string)
+    };
+    if harness == "antigravity" {
+        let answer = hook(json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": "berth-install-check",
+            "cwd": cwd_text,
+            "workspacePaths": [cwd_text],
+            "toolCall": {"id": "check", "name": "run_command",
+                         "args": {"CommandLine": "cargo build"}},
+        }))?
+        .ok_or(silent)?;
+        let command = rewritten(&answer["overwrite"]["CommandLine"])
+            .filter(|_| answer["decision"] == "ask")
+            .ok_or_else(|| format!("unexpected answer {answer}"))?;
+        let answer = hook(json!({
+            "hookEventName": "SessionStart",
+            "conversationId": "berth-install-check",
+            "cwd": cwd_text,
+            "workspacePaths": [cwd_text],
+        }))?
+        .ok_or("the hook printed nothing for SessionStart")?;
+        answer["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .filter(|text| text.contains("berth"))
+            .ok_or_else(|| format!("unexpected answer to SessionStart {answer}"))?;
+        return Ok(format!(
+            "{} (decision ask); SessionStart injects the explanation",
+            became(&command)
+        ));
+    }
+    let answer = hook(json!({
         "session_id": "berth-install-check",
         "transcript_path": "/dev/null",
-        "cwd": cwd.to_string_lossy(),
+        "cwd": cwd_text,
         "permission_mode": "default",
         "hook_event_name": "PreToolUse",
         "tool_name": "Bash",
         "tool_input": {"command": "cargo build"},
-    });
+    }))?
+    .ok_or(silent)?;
+    let output = &answer["hookSpecificOutput"];
+    let command = rewritten(&output["updatedInput"]["command"])
+        .ok_or_else(|| format!("unexpected answer {answer}"))?;
+    if harness == "codex" && output["permissionDecision"] != "allow" {
+        return Err(format!("unexpected answer {answer}"));
+    }
+    Ok(became(&command))
+}
+
+/// Runs `<bin> hook <harness>` on one event and returns its answer; `None` when it printed none.
+fn run_hook(
+    bin: &Path,
+    harness: &str,
+    config_file: &Path,
+    scratch: &Scratch,
+    cwd: &Path,
+    event: &Value,
+) -> Result<Option<Value>, String> {
     let mut child = Command::new(bin)
         .args(["hook", harness])
         .env("BERTH_CONFIG", config_file)
         .env("BERTH_RUNTIME_DIR", scratch.0.join("runtime"))
-        .current_dir(&cwd)
+        .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1143,17 +1343,7 @@ fn check_hook(
     let out = child
         .wait_with_output()
         .map_err(|e| format!("did not finish: {e}"))?;
-    let answer: Value = serde_json::from_slice(&out.stdout)
-        .map_err(|_| "no rewrite (the hook printed no answer)".to_string())?;
-    let output = &answer["hookSpecificOutput"];
-    let command = output["updatedInput"]["command"]
-        .as_str()
-        .filter(|c| c.ends_with(" cargo build") && c.contains("berth"))
-        .ok_or_else(|| format!("unexpected answer {answer}"))?;
-    if harness == "codex" && output["permissionDecision"] != "allow" {
-        return Err(format!("unexpected answer {answer}"));
-    }
-    Ok(command.to_string())
+    Ok(serde_json::from_slice(&out.stdout).ok())
 }
 
 /// A private temporary directory for the run, removed at the end.
@@ -1236,7 +1426,11 @@ mod tests {
                 "/cl",
                 "--codex-home",
                 "/cx",
+                "--gemini-dir",
+                "/g",
+                "--t3-dir=/t",
                 "--no-codex",
+                "--no-antigravity",
                 "--dry-run",
             ]),
             true,
@@ -1245,7 +1439,9 @@ mod tests {
         };
         assert_eq!(o.bin_dir, Path::new("/b"));
         assert_eq!(o.config_file, Path::new("/c/berth/config.toml"));
-        assert!(o.dry_run && o.claude && !o.codex);
+        assert_eq!(o.gemini_dir, Path::new("/g"));
+        assert_eq!(o.t3_dir, Path::new("/t"));
+        assert!(o.dry_run && o.claude && !o.codex && !o.antigravity);
         assert!(parse(&args(&["--config", "x"]), false).is_err());
         assert!(parse(&args(&["--bin-dir"]), true).is_err());
         assert!(parse(&args(&["--dry-run=1"]), true).is_err());
