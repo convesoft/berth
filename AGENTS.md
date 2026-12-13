@@ -1,53 +1,50 @@
-# Rules for agents working on berth
+# Working on Berth
 
-`README.md` is the specification of the interface. Read it first.
+Read [README.md](README.md) first. It specifies the CLI and hook behavior. Keep it current
+when the interface changes. Read [RELEASE.md](RELEASE.md) for packaging and publishing work.
 
-## Scope
+## Design
 
-- Do the task in your brief and nothing else. If the brief and `README.md` disagree, or a
-  requirement cannot be met, stop and report it instead of choosing silently.
-- Keep it small: one Rust binary, no daemon, no abstraction for a need that does not exist yet.
-  New dependencies need a reason stated in your report; the current ones are `libc`, `serde`,
-  `serde_json` and `toml`.
-- `berth` sits in front of every heavy command: it must start fast and must never make a command
-  fail that would have worked without it (it fails open; see `README.md`).
-- Do not adopt or copy code from `fgate`, `mr-boxington`/`mbx` or `cargo-hauler`.
+- Keep the launcher and hooks in one fast Rust 2024 binary on stable Rust. The npm launcher
+  selects a native binary. Installed agent hooks must work without Node or the npm cache.
+- Hook classification is opt-in. Keep project command rules in the Git checkout's
+  `.berth.toml` and machine limits in the user configuration. Use the same analysis for
+  `berth explain` and the hooks. Keep examples and precedence tests aligned.
+- Follow the README's failure behavior. A broken hook must let the agent continue, shared
+  commands fail open, and an exclusive measurement must never run unguarded by accident.
+  Handle environmental errors without `unwrap` or `expect`. Prefix diagnostics with `berth:`
+  on stderr.
+- Avoid new dependencies unless needed. Explain additions and check the package license
+  notices. Do not copy code from fgate, mr-boxington/mbx or cargo-hauler.
 
-## This machine is shared
+## Shared machines
 
-Other agents are building and testing on this machine while you work.
+- Keep edits in this checkout. Leave other repositories, live installations, agent profiles,
+  shell settings, mise and Cargo configuration alone unless specifically asked to change them.
+  Never print, log or commit credentials.
+- Use disk-backed `$TMPDIR` or a private `$HOME/.tmp` with mode 0700. Create scratch space with
+  `mktemp -d "$TMPDIR/agent.XXXXXXXX"`. Keep reusable build outputs in `target/`. For Unix
+  sockets use a fresh directory under `$XDG_RUNTIME_DIR` and keep paths under 108 bytes.
+  Clean up only your own temporary files and processes.
+- Isolate tests with per-test `BERTH_CONFIG`, `BERTH_RUNTIME_DIR`, and unique systemd slice
+  names. Stop the slices you create. Use disposable homes for installer and agent tests,
+  including `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GEMINI_HOME` and `T3CODE_HOME`. Check dry runs,
+  idempotence, symlinks and preservation of unrelated settings.
+- Exercise real locks, commands and scopes with small workloads. Avoid artificial load and
+  long benchmarks. If the task calls for building another project, cap it at eight jobs and
+  mention it in the report.
 
-- Change nothing outside this checkout and your temporary directories. Never edit
-  `~/.claude/*`, `~/.codex/*`, `~/.cargo/config.toml`, `~/.config/*`, shell profiles or mise
-  configuration, and never install `berth` anywhere. Other repositories are read-only.
-- Temporary files, test projects and build output go under `$TMPDIR` (`mktemp -d
-  "$TMPDIR/berth-XXXX"`) or in this checkout, never under `/tmp`, which is small and RAM-backed.
-- Tests never touch the live state. Every test sets `BERTH_CONFIG` and `BERTH_RUNTIME_DIR` to
-  paths in its own temporary directory, and a `slice` name of its own (for example
-  `berthtest<pid>`) wherever systemd is involved, and stops the slices it created.
-- A Unix socket path must stay under 108 bytes: sockets and lock files of tests that need short
-  paths go in a fresh directory under `$XDG_RUNTIME_DIR`, removed afterwards.
-- Start no artificial load and no long benchmark. Test commands are small (`sleep`, `true`, a
-  tiny Cargo or pnpm project). If your task needs a real build of another project, cap it
-  (`-j 8`) and say so in your report.
-- To test against Claude Code or Codex, use a disposable `CLAUDE_CONFIG_DIR` or `CODEX_HOME`
-  under `$TMPDIR`, as your brief describes. Never print, log or commit credentials.
+## Verification and delivery
 
-## Code
-
-- Rust 2024, stable toolchain. Errors that the user sees go to stderr and start with `berth:`.
-- No `unwrap`/`expect` on anything that depends on the environment (files, locks, systemd,
-  parsing); such failures follow the fail-open rule.
-- Unit tests sit beside the code; tests that start processes go in `tests/`. A feature is done
-  when the real workflow runs: real commands, real locks, real systemd scopes.
-- Comments say why, not what. No commented-out code.
-
-## Before you report
-
-- `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` pass.
-- `README.md` matches what the code does: remove *(planned)* from what now works and correct
-  anything you implemented differently, with the reason in your report.
-- Commit on your branch with a conventional subject (`feat: ...`, `fix: ...`, `test: ...`).
-  Do not push, merge or rebase onto other branches.
-- Report: what works and how you verified it (commands and their output), what does not work or
-  was not verified, and every decision you took that the brief left open.
+- Keep unit tests beside the code and process-level tests in `tests/`. Run `cargo fmt --check`,
+  `cargo clippy --all-targets -- -D warnings` and `cargo test`. For packaging changes also run
+  `cargo build --release --locked`, `node npm/pack.mjs` and `node npm/smoke.mjs` on Linux.
+  Report results, skipped checks and any material assumptions.
+- Commit scoped changes with conventional subjects on a feature branch. For PR delivery,
+  push the feature branch and open or update a PR against `convesoft/berth`'s `main`.
+  Respect requests to keep work local. Never push directly to `main` or rewrite shared
+  history. Merge by squash through GitHub after both Linux checks pass and the user
+  authorizes the merge. Write the PR title and body as the eventual commit message.
+- Publishing needs separate authorization. Use the Release workflow on `main` with the
+  protected `release` environment and npm trusted publishing. Dry-run first. Release
+  candidates use `next` and stable versions use `latest`. Never publish from a PR.
