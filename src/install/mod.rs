@@ -541,6 +541,9 @@ impl FileChange {
 fn read(path: &Path) -> Result<Option<Vec<u8>>, String> {
     match fs::read(path) {
         Ok(data) => Ok(Some(data)),
+        Err(e) if e.kind() == ErrorKind::NotFound && path.is_symlink() => {
+            Err("broken symlink".into())
+        }
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.to_string()),
     }

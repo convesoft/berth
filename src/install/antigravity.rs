@@ -172,8 +172,20 @@ pub(super) fn plan(o: &Options, bin: &Path, run: &mut Run) -> Plan {
                     &[Profiles::Symlink, Profiles::Separate, Profiles::Skip][..],
                 )
             };
-            let Some(answer) = prompt(&question, choices) else {
-                let message = format!("{question} Pass --agy-profiles=symlink|separate|skip.");
+            let answer = if o.dry_run {
+                None
+            } else {
+                prompt(&question, choices)
+            };
+            let Some(answer) = answer else {
+                let policies = if broken.is_some() {
+                    "symlink|skip"
+                } else if existing {
+                    "separate|skip"
+                } else {
+                    "symlink|separate|skip"
+                };
+                let message = format!("{question} Pass --agy-profiles={policies}.");
                 if o.dry_run {
                     say("antigravity", "pending", message);
                 } else {

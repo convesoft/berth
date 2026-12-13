@@ -1307,6 +1307,24 @@ fn doctor_reports_problems_without_writing_to_the_installation() {
 }
 
 #[test]
+fn doctor_rejects_an_unusable_queue() {
+    let f = Fixture::new();
+    f.write(
+        "config/berth/config.toml",
+        "slots = 0\n[env]\nCARGO_BUILD_JOBS = '0'\n",
+    );
+    let out = f.run(&["doctor", "--no-codex"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("slots must be at least 1"));
+    f.write(
+        "config/berth/config.toml",
+        "[env]\nCARGO_BUILD_JOBS = '0'\n",
+    );
+    let out = f.run(&["doctor", "--no-codex"]);
+    assert!(stderr(&out).contains("CARGO_BUILD_JOBS cannot be zero"));
+}
+
+#[test]
 fn doctor_checks_the_active_checkout_and_never_uses_its_rules_as_machine_settings() {
     let f = Fixture::new();
     f.write("project/.git/HEAD", "ref: refs/heads/main\n");
@@ -1350,6 +1368,23 @@ fn doctor_validates_codex_trust_in_a_scratch_home() {
     let out = f.run(&["doctor", "--no-claude"]);
     assert!(stdout(&out).contains("codex   ok"), "{}", stderr(&out));
     assert_eq!(f.snapshot(), before);
+    let config = f.read("codex/config.toml");
+    let alias = f.path("codex-link");
+    std::os::unix::fs::symlink(f.path("codex"), &alias).unwrap();
+    let out = f.run(&[
+        "doctor",
+        "--no-claude",
+        "--codex-home",
+        alias.to_str().unwrap(),
+    ]);
+    assert!(stdout(&out).contains("codex   ok"), "{}", stderr(&out));
+    f.write("codex/config.toml", &format!("{config}\nenabled = false\n"));
+    let out = f.run(&["doctor", "--no-claude"]);
+    assert!(
+        stderr(&out).contains("Codex hook is disabled"),
+        "{}",
+        stderr(&out)
+    );
     f.write("codex/config.toml", "");
     let out = f.run(&["doctor", "--no-claude"]);
     assert_eq!(out.status.code(), Some(1));
@@ -1386,6 +1421,14 @@ fn interactive_setup_accepts_sizing_and_offers_a_decision_per_profile() {
     };
     // Default to the suggested hardware settings, link, create, update and skip, then EOF.
     input.write_all(b"\n\nc\nu\n\n\x04").unwrap();
+    let dry = f
+        .command(&["sync", "--dry-run", "--no-codex"])
+        .stdin(terminal.try_clone().unwrap())
+        .stderr(terminal.try_clone().unwrap())
+        .output()
+        .unwrap();
+    assert_ok(&dry);
+    assert_eq!(stdout(&dry).matches("pending").count(), 4);
     let out = f
         .command(&["install", "--no-codex"])
         .stdin(terminal.try_clone().unwrap())
@@ -1431,4 +1474,27 @@ fn sync_restores_a_stale_or_non_executable_binary_and_preserves_config() {
     assert_ok(&f.run(&["sync", "--no-codex"]));
     assert_ne!(fs::metadata(&bin).unwrap().permissions().mode() & 0o100, 0);
     assert_eq!(f.read("config/berth/config.toml"), config);
+}
+
+#[test]
+fn setup_reports_broken_links_before_applying_the_plan() {
+    for name in [
+        "bin/berth",
+        "claude/settings.json",
+        "config/berth/config.toml",
+        "codex/hooks.json",
+    ] {
+        let f = Fixture::new();
+        let file = f.path(name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("missing", &file).unwrap();
+        let mut args = vec!["sync", "--dry-run"];
+        if !name.starts_with("codex/") {
+            args.push("--no-codex");
+        }
+        let out = f.run(&args);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(stderr(&out).contains("broken symlink"), "{}", stderr(&out));
+        assert!(file.is_symlink());
+    }
 }

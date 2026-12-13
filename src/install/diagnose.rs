@@ -69,9 +69,6 @@ pub fn doctor(args: &[String]) -> ExitCode {
 
 fn check_config(path: &Path, run: &mut Run) {
     let cfg = read_text(path).and_then(|text| {
-        if text.is_none() && path.is_symlink() {
-            return Err("broken symlink".into());
-        }
         toml::from_str::<config::Config>(&text.unwrap_or_default())
             .map_err(|e| e.message().to_string())
     });
@@ -142,11 +139,7 @@ fn runtime() -> Result<PathBuf, String> {
 
 fn check_file(harness: &str, file: &Path, bin: &Path, o: &Options, run: &mut Run) {
     let check = || -> Result<(), String> {
-        let text = read_text(file)?.ok_or(if file.is_symlink() {
-            "broken symlink"
-        } else {
-            "missing, run berth sync"
-        })?;
+        let text = read_text(file)?.ok_or("missing, run berth sync")?;
         let command = hook_command(bin, harness);
         let doc = serde_json::from_str::<Value>(&text).map_err(|e| e.to_string())?;
         let agy = harness == "antigravity";
@@ -175,11 +168,30 @@ fn check_file(harness: &str, file: &Path, bin: &Path, o: &Options, run: &mut Run
             let config = read_text(&o.codex_home.join("config.toml"))?.unwrap_or_default();
             let config =
                 toml::from_str::<toml::Table>(&config).map_err(|e| e.message().to_string())?;
+            let states = config
+                .get("hooks")
+                .and_then(|v| v.get("state"))
+                .and_then(toml::Value::as_table);
             for (key, hash) in trust {
-                let found = config
-                    .get("hooks")
-                    .and_then(|v| v.get("state"))
-                    .and_then(|v| v.get(&key))
+                // Codex may record a canonical path even when CODEX_HOME is a symlink.
+                let state = states.and_then(|table| {
+                    table.get(&key).or_else(|| {
+                        let suffix = key.strip_prefix(file.to_str()?)?;
+                        table.iter().find_map(|(name, value)| {
+                            name.strip_suffix(suffix)
+                                .filter(|path| same_file(path, file))
+                                .map(|_| value)
+                        })
+                    })
+                });
+                if state
+                    .and_then(|v| v.get("enabled"))
+                    .and_then(toml::Value::as_bool)
+                    == Some(false)
+                {
+                    return Err("Codex hook is disabled".into());
+                }
+                let found = state
                     .and_then(|v| v.get("trusted_hash"))
                     .and_then(toml::Value::as_str);
                 if found != Some(&hash) {
