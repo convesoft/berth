@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { dispatcher, native, tarball, version } from "./packages.mjs";
 
-const platform = native.find(p => p.cpu.includes(process.arch));
+const platform = native.find(p => p.cpu.includes(process.arch) && p.os.includes(process.platform));
+assert(platform, "Run this test on Linux x64 or arm64");
 const dir = mkdtempSync(join(tmpdir(), "berth-smoke-"));
 const env = {
   HOME: dir, TMPDIR: dir, PATH: `${dir}/.local/bin:${process.env.PATH}`,

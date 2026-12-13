@@ -17,6 +17,8 @@ on:
 
 permissions:
   contents: read
+env:
+  RUSTUP_TOOLCHAIN: stable
 concurrency:
   group: npm-release
   cancel-in-progress: false
@@ -30,6 +32,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
       - id: version
         env:
           DIST_TAG: ${{ inputs.dist_tag }}
@@ -64,6 +67,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 26
@@ -75,7 +79,10 @@ jobs:
       - name: Check both platforms tested the same dispatcher
         run: |
           cd target/archive
-          cmp npm-ubuntu-22.04/convesoft-berth-[0-9]*.tgz npm-ubuntu-22.04-arm/convesoft-berth-[0-9]*.tgz
+          # Compare the tar streams, including modes, independent of gzip implementations.
+          gzip -dc npm-ubuntu-22.04/convesoft-berth-[0-9]*.tgz > x64.tar
+          gzip -dc npm-ubuntu-22.04-arm/convesoft-berth-[0-9]*.tgz > arm64.tar
+          cmp x64.tar arm64.tar
           mkdir ../npm
           cp npm-ubuntu-22.04/*.tgz npm-ubuntu-22.04-arm/*-linux-arm64-gnu-*.tgz ../npm/
       - run: node npm/release.mjs dry-run
@@ -100,6 +107,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 26
@@ -123,6 +131,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24

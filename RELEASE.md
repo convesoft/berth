@@ -51,7 +51,7 @@ then deletes the npm tree and verifies the copy still works.
    `main`. Check that CI passes on x64 and ARM64.
 2. Run [Release](https://github.com/convesoft/berth/actions/workflows/release.yml)
    on `main` with the matching channel. Leave **dry_run** enabled. This reruns CI
-   on both architectures, compares the launcher tarballs, checks registry state
+   on both architectures, compares the uncompressed launcher archives, checks registry state
    and runs `npm publish --dry-run`. Inspect the `verified` artifact.
 3. Run Release again on the same commit with **dry_run** disabled. Check the
    commit before approving the environment. Both native

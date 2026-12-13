@@ -12,8 +12,11 @@ if (!optionalDependencies[name]) fail("requires Linux on x64 or arm64");
 if (typeof process.execve !== "function") fail("requires Node.js 24 or later");
 
 const glibc = process.report.getReport().header.glibcVersionRuntime ?? "0.0";
-const [major, minor] = glibc.split(".").map(Number);
-if (major < 2 || (major === 2 && minor < 35)) fail("requires glibc 2.35 or later");
+const versionMatch = /^(\d+)\.(\d+)/.exec(glibc);
+if (!versionMatch || Number(versionMatch[1]) < 2 ||
+    (Number(versionMatch[1]) === 2 && Number(versionMatch[2]) < 35)) {
+  fail("requires glibc 2.35 or later");
+}
 
 let binary;
 try {

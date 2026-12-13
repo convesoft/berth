@@ -33,7 +33,11 @@ for (const pkg of [...native, dispatcher]) {
   const integrity = "sha512-" + createHash("sha512").update(readFileSync(file)).digest("base64");
   const data = await metadata(pkg);
   const previous = data.versions[version];
-  if (previous) assert.equal(previous.dist.integrity, integrity, `${pkg.name}@${version} already differs`);
+  if (previous) {
+    assert.equal(previous.dist.integrity, integrity, `${pkg.name}@${version} already differs`);
+    assert.equal(data["dist-tags"][tag], version,
+      `${pkg.name}@${version} exists without the expected ${tag} tag. Check registry propagation and tags before retrying.`);
+  }
   const tags = { ...data["dist-tags"], [tag]: version };
   assert.equal(tags.bootstrap, "0.0.0", `Bootstrap ${pkg.name} before releasing`);
   archives.push({ pkg, file, integrity, tags, previous });
