@@ -39,9 +39,20 @@ jobs:
           # Ubuntu 22.04 normally delegates only memory and pids to the user manager.
           manager="user@$(id -u).service"
           sudo mkdir -p "/run/systemd/system/$manager.d"
-          printf '[Service]\nDelegate=cpu memory pids\n' | sudo tee "/run/systemd/system/$manager.d/berth.conf"
+          printf '[Service]\nDelegate=cpu memory pids\nCPUWeight=100\n' | sudo tee "/run/systemd/system/$manager.d/berth.conf"
           sudo systemctl daemon-reload
-          sudo systemctl start "$manager"
+          # A pre-existing user manager discovered its controllers before the drop-in.
+          # Restart it on this disposable VM so it sees the new delegation.
+          sudo systemctl restart "$manager"
+          group=$(systemctl show "$manager" --property=ControlGroup --value)
+          controllers="/sys/fs/cgroup$group/cgroup.controllers"
+          cat "$controllers"
+          for controller in cpu memory; do
+            if ! grep -qw "$controller" "$controllers"; then
+              echo "::error::$manager lacks the $controller controller"
+              exit 1
+            fi
+          done
           export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
           systemd-run --user --wait --pipe --collect --working-directory="$PWD" \

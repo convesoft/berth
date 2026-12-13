@@ -219,12 +219,12 @@ fn assert_cgroup_file(dir: &Path, name: &str, want: &str) {
     let path = dir.join(name);
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
-        let actual = fs::read_to_string(&path).unwrap_or_default();
-        if actual.trim() == want {
+        let actual = fs::read_to_string(&path);
+        if actual.as_ref().is_ok_and(|text| text.trim() == want) {
             return;
         }
         if Instant::now() > deadline {
-            panic!("{}: {:?}, want {want:?}", path.display(), actual.trim());
+            panic!("{}: {actual:?}, want {want:?}", path.display());
         }
         std::thread::sleep(Duration::from_millis(10));
     }
