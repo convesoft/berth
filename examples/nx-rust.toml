@@ -1,6 +1,6 @@
 # nx-rust. Copy to .berth.toml in the repository root.
 # The registry runs until stopped, so it must not hold a slot.
-skip = ["nx local-registry", "nx run *:local-registry"]
+skip = ["* {--help,-h,--version,-V}", "nx local-registry", "nx run *:local-registry"]
 shared = [
   "cargo {build,b,check,c,clippy,test,t,doc,d,rustc,run,r}",
   "cargo nextest run",

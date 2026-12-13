@@ -54,11 +54,7 @@ pub fn main(args: &[String]) -> ExitCode {
         }
         return exec_directly(argv, &direct_env);
     }
-    let cfg = match config::load() {
-        Ok(cfg) if cfg.slots == 0 => Err("slots must be at least 1".to_string()),
-        loaded => loaded.map_err(|e| one_line(&e)),
-    };
-    let cfg = match cfg {
+    let cfg = match config::load().map_err(|e| one_line(&e)) {
         Ok(cfg) => cfg,
         Err(e) if exclusive => {
             note(&format!(

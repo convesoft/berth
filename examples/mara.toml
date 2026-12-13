@@ -1,5 +1,5 @@
 # Mara. Copy to .berth.toml in the repository root.
-skip = ["scripts/verify.sh check"]
+skip = ["* {--help,-h,--version,-V}", "scripts/verify.sh check"]
 shared = [
   "cargo {build,b,check,c,clippy,test,t,doc,d,rustc,run,r}",
   "cargo nextest run",

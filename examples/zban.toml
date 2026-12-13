@@ -1,4 +1,5 @@
 # Zban. Copy to .berth.toml in the repository root.
+skip = ["* {--help,-h,--version,-V}"]
 shared = [
   "cargo {build,b,check,c,clippy,test,t,doc,d,rustc,run,r}",
   "cargo nextest run",

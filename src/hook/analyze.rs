@@ -5,7 +5,7 @@ use super::pattern::Pattern;
 use super::policy::{Patterns, Rules};
 use super::rules::{self, Chain, Flags, Runner};
 use super::shell::{self, Construct, Place, Script, Simple, Word};
-use std::cell::RefCell;
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
@@ -18,9 +18,16 @@ pub struct Context<'a> {
     pub project_of: &'a dyn Fn(&Path) -> (String, Option<PathBuf>),
     pub explain: bool,
     /// The prefix to insert, quoted for the shell: `berth` or the path of this executable.
-    pub prefix: String,
+    pub prefix: OnceCell<String>,
     /// The path of this executable, also recognised as an existing prefix.
     pub self_path: Option<String>,
+}
+
+impl Context<'_> {
+    fn prefix(&self) -> &str {
+        self.prefix
+            .get_or_init(|| super::prefix(self.self_path.as_deref()))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,12 +51,13 @@ pub fn analyze(cx: &Context, command: &str) -> Decision {
     let a = Analyzer {
         cx,
         projects: RefCell::new(HashMap::new()),
+        pass_reason: Cell::new(None),
     };
     let script = match shell::parse(command) {
         Ok(script) => script,
         Err(_) => {
             return match a.crude(command, &cx.cwd) {
-                None => Decision::Pass,
+                None => a.pass(),
                 Some(found) => Decision::Refuse {
                     reason: a.unparsed_reason(&found),
                 },
@@ -60,7 +68,7 @@ pub fn analyze(cx: &Context, command: &str) -> Decision {
     for s in &script.simples {
         let dir = a.resolve(&cx.cwd, &s.dir);
         let verdict = a.verdict(&s.words, s.time, &dir, 0);
-        plan.add(&cx.prefix, verdict, s.place, s.time);
+        plan.add(cx, verdict, s.place, s.time);
     }
     for heredoc in &script.heredocs {
         if !a.feeds_shell(&script, heredoc.owner) {
@@ -72,12 +80,7 @@ pub fn analyze(cx: &Context, command: &str) -> Decision {
             Ok(body) => {
                 for s in &body.simples {
                     let verdict = a.verdict(&s.words, s.time, &a.resolve(&dir, &s.dir), 1);
-                    plan.add(
-                        &cx.prefix,
-                        verdict,
-                        Place::Closed(Construct::HereDocument),
-                        false,
-                    );
+                    plan.add(cx, verdict, Place::Closed(Construct::HereDocument), false);
                 }
             }
             Err(_) => {
@@ -94,7 +97,7 @@ pub fn analyze(cx: &Context, command: &str) -> Decision {
         };
     }
     if plan.edits.is_empty() {
-        return Decision::Pass;
+        return a.pass();
     }
     if cx.explain {
         let mode = match (plan.shared, plan.exclusive) {
@@ -190,12 +193,12 @@ fn prefix_text(prefix: &str, flags: Flags, dashdash: bool) -> String {
 }
 
 impl Plan {
-    fn add(&mut self, prefix: &str, verdict: Verdict, place: Place, time: bool) {
+    fn add(&mut self, cx: &Context, verdict: Verdict, place: Place, time: bool) {
         let exclusive = match verdict {
             Verdict::Pass => return,
             Verdict::Heavy { at, flags } => {
                 self.edits
-                    .push((at.offset, prefix_text(prefix, flags, at.dashdash)));
+                    .push((at.offset, prefix_text(cx.prefix(), flags, at.dashdash)));
                 self.flags |= flags;
                 self.time |= time;
                 flags.exclusive
@@ -213,7 +216,7 @@ impl Plan {
                 match at {
                     Some(at) => self
                         .edits
-                        .push((at.offset, prefix_text(prefix, flags, at.dashdash))),
+                        .push((at.offset, prefix_text(cx.prefix(), flags, at.dashdash))),
                     None => self.no_example = true,
                 }
                 self.flags |= flags;
@@ -250,9 +253,20 @@ fn apply(command: &str, edits: &[(usize, String)]) -> String {
 struct Analyzer<'a> {
     cx: &'a Context<'a>,
     projects: RefCell<HashMap<PathBuf, (String, Rules)>>,
+    pass_reason: Cell<Option<&'static str>>,
 }
 
 impl Analyzer<'_> {
+    fn pass(&self) -> Decision {
+        if self.cx.explain {
+            match self.pass_reason.get() {
+                Some(reason) => println!("Decision: {reason}"),
+                None => println!("Reason: No matching rule\nDecision: unchanged"),
+            }
+        }
+        Decision::Pass
+    }
+
     /// An explicit skip also prevents looking inside a script. With no match we must
     /// still look for configured commands in e.g. `bash -c`.
     fn matched(&self, dir: &Path, matches: impl Fn(&Pattern) -> bool) -> Option<Found> {
@@ -275,13 +289,13 @@ impl Analyzer<'_> {
             (name, rules.unwrap_or_default())
         });
         let Some(selection) = self.cx.patterns.classify(name, checkout, matches) else {
-            if self.cx.explain {
-                println!("Reason: No matching rule");
-            }
             return Some(Found::default());
         };
         if self.cx.explain {
             selection.explain();
+            if selection.flags().is_none() {
+                self.pass_reason.set(Some("skip"));
+            }
         }
         selection.flags().map(|flags| Found { heavy: true, flags })
     }
@@ -314,6 +328,7 @@ impl Analyzer<'_> {
         }
         if chain.bypass || chain.empty {
             if self.cx.explain {
+                self.pass_reason.set(Some("unchanged"));
                 println!(
                     "Reason: {}",
                     if chain.bypass {
@@ -328,13 +343,14 @@ impl Analyzer<'_> {
         if let Some(berth) = chain.berth {
             if self.cx.explain {
                 println!("Existing prefix: berth{}", berth.flags.text());
+                self.pass_reason.set(Some("already wrapped"));
             }
-            if berth.flags.exclusive && berth.flags.no_cache {
+            if berth.flags.exclusive && berth.flags.no_cache && !self.cx.explain {
                 return Verdict::Pass;
             }
             let below = words.get(berth.below..).unwrap_or(&[]);
             let inner = rules::chain(below, self_path);
-            let wanted = match self.classify(below, &inner, false, dir, depth) {
+            let wanted = match self.classify(below, &inner, timed, dir, depth) {
                 Kind::Cheap => Flags::default(),
                 Kind::Heavy { flags } | Kind::Runs { flags, .. } => flags,
             };
@@ -418,9 +434,10 @@ impl Analyzer<'_> {
                     _ => self.found(self.verdict(inner, false, dir, depth + 1)),
                 };
                 if found.heavy {
+                    flags |= found.flags;
                     return Kind::Runs {
                         runner: runs.runner,
-                        flags: found.flags,
+                        flags,
                     };
                 }
             }
@@ -498,37 +515,50 @@ impl Analyzer<'_> {
 
     /// Looks for a heavy program among the bare words of text the parser could not read.
     fn crude(&self, text: &str, dir: &Path) -> Option<Crude> {
-        let tokens: Vec<String> = text
-            .split(|c: char| c.is_whitespace() || ";&|()<>`".contains(c))
-            .map(|t| {
-                t.chars()
-                    .filter(|c| !"'\"\\".contains(*c))
-                    .collect::<String>()
+        // Fallback matching tries every possible program position. Bound its cost for
+        // malformed input and keep a later command's skip rule out of earlier arguments.
+        const MAX_WORDS: usize = 256;
+        if text.len() > 64 * 1024 {
+            return None;
+        }
+        text.split([';', '&', '|', '(', ')', '\n', '`'])
+            .find_map(|segment| {
+                let tokens: Vec<String> = segment
+                    .split(|c: char| c.is_whitespace() || "<>".contains(c))
+                    .map(|t| {
+                        t.chars()
+                            .filter(|c| !"'\"\\".contains(*c))
+                            .collect::<String>()
+                    })
+                    .filter(|t| !t.is_empty())
+                    .take(MAX_WORDS + 1)
+                    .collect();
+                if tokens.len() > MAX_WORDS {
+                    return None;
+                }
+                let words: Vec<&str> = tokens.iter().map(String::as_str).collect();
+                (0..words.len()).find_map(|k| {
+                    let words = &words[k..];
+                    let Found { heavy, flags } = self.matched(dir, |p| p.matches(words))?;
+                    heavy.then(|| Crude {
+                        flags,
+                        words: words.iter().take(2).map(|w| w.to_string()).collect(),
+                    })
+                })
             })
-            .filter(|t| !t.is_empty())
-            .collect();
-        let words: Vec<&str> = tokens.iter().map(String::as_str).collect();
-        (0..words.len()).find_map(|k| {
-            let words = &words[k..];
-            let Found { heavy, flags } = self.matched(dir, |p| p.matches(words))?;
-            heavy.then(|| Crude {
-                flags,
-                words: words.iter().take(2).map(|w| w.to_string()).collect(),
-            })
-        })
     }
 
     fn example(&self, crude: &Crude) -> String {
         let dashdash = crude.words.first().is_some_and(|w| rules::is_subcommand(w));
         format!(
             "{}{} …",
-            prefix_text(&self.cx.prefix, crude.flags, dashdash),
+            prefix_text(self.cx.prefix(), crude.flags, dashdash),
             crude.words.join(" ")
         )
     }
 
     fn unparsed_reason(&self, crude: &Crude) -> String {
-        let prefix = &self.cx.prefix;
+        let prefix = self.cx.prefix();
         format!(
             "berth: this hook cannot parse this command line (check its quoting), and it seems to \
              start a heavy program (`{}`). Heavy commands on this machine run through `{prefix}`, \
@@ -540,7 +570,7 @@ impl Analyzer<'_> {
     }
 
     fn refusal_reason(&self, command: &str, plan: &Plan) -> String {
-        let prefix = &self.cx.prefix;
+        let prefix = self.cx.prefix();
         let place = match plan.why[0] {
             Why::Construct(Construct::Substitution) => "inside a command substitution `$(…)`",
             Why::Construct(Construct::Backquote) => "inside a backquoted command substitution",

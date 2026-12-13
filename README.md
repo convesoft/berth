@@ -246,8 +246,7 @@ the command alone. The examples below assume `shared = ["cargo {build,test}", "p
   the leading `cd` commands of a list.
 
   A heavy program named like a `berth` subcommand (`hook`, `status`, `install`, `uninstall`,
-  `sync`, `doctor`, `explain`)
-  gets `berth -- <program>`, with any flags in front of the `--` (`status` becomes
+  `sync`, `doctor`, `explain`) gets `berth -- <program>`, with any flags in front of the `--` (`status` becomes
   `berth -- status`), since `berth status` would run the subcommand.
 - **Refuse.** Where inserting the prefix is not safe, the hook denies the call, and the reason
   tells the agent to run the command again with `berth` in front of the heavy program, with the
@@ -255,7 +254,8 @@ the command alone. The examples below assume `shared = ["cargo {build,test}", "p
   loop, `if`, `case` or function body, in `$(…)`, backquotes or `<(…)`, in a here-document that a
   shell runs (`bash <<EOF`, `cat <<EOF | sh`), behind `xargs`, `find -exec`, `parallel` or
   `eval`, or when the parser cannot read the line (unbalanced quoting, `coproc`) and its words
-  show a heavy program. A line that cannot be read and shows no heavy program passes.
+  show a heavy program. This fallback checks each command separately, ignoring unparseable
+  inputs over 64 KiB and segments over 256 words. A line with no detected heavy program passes.
 - **Pass.** Anything else is left alone, without output: cheap commands, other tools than the
   shell tool, a heavy command that already has `berth` in front of it or of a wrapper
   (`timeout 600 berth cargo test`, `berth bash -c '…'`, `berth -- status`, also inside a loop)
@@ -356,7 +356,8 @@ for examples to copy into individual repositories.
 
 `berth explain [--] <command> [args...]` uses the hook's parser and rules in the current directory.
 It prints the project, matching patterns and sources, and the proposed rewrite or reason for
-passing or refusing. It runs no command and takes no slot. Pass a single quoted shell line to
+passing or refusing. An explicit `skip` rule, an already wrapped command and an unmatched
+command are reported separately. It runs no command and takes no slot. Pass a single quoted shell line to
 inspect a pipeline or a change of directory. With multiple arguments it preserves word boundaries.
 
 ```sh

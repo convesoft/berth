@@ -79,7 +79,9 @@ fn decide(command: &str, cwd: PathBuf) -> Option<Decision> {
 
 fn evaluate(command: &str, cwd: PathBuf, cfg: &config::Config, explain: bool) -> Decision {
     let patterns = Patterns::new(cfg);
-    let (prefix, self_path) = prefix();
+    let self_path = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.into_os_string().into_string().ok());
     let project_of = |dir: &Path| project::locate(cfg, dir);
     let cx = Context {
         patterns: &patterns,
@@ -87,7 +89,7 @@ fn evaluate(command: &str, cwd: PathBuf, cfg: &config::Config, explain: bool) ->
         home: std::env::var_os("HOME").map(PathBuf::from),
         project_of: &project_of,
         explain,
-        prefix,
+        prefix: Default::default(),
         self_path,
     };
     analyze::analyze(&cx, command)
@@ -127,7 +129,7 @@ pub fn explain(args: &[String]) -> ExitCode {
         }
     };
     match evaluate(&command, cwd, &cfg, true) {
-        Decision::Pass => println!("Decision: skip"),
+        Decision::Pass => {}
         Decision::Rewrite { command, .. } => println!("Rewrite: {command}"),
         Decision::Refuse { reason } => println!("Decision: refuse\nReason: {reason}"),
     }
@@ -361,29 +363,24 @@ fn first_in_session(session: Option<&str>) -> bool {
 }
 
 /// `berth` when the `berth` found on `PATH` is this executable, else this executable's path, so
-/// that the rewritten command runs even where `berth` is not installed. Also returns the path,
-/// which counts as an existing prefix.
-fn prefix() -> (String, Option<String>) {
-    let exe = std::env::current_exe().ok();
-    let exe_text = exe.as_deref().and_then(Path::to_str).map(str::to_string);
+/// that the rewritten command runs even where `berth` is not installed.
+fn prefix(exe: Option<&str>) -> String {
+    let Some(exe) = exe else {
+        return "berth".into();
+    };
     let on_path = std::env::var_os("PATH").and_then(|paths| {
         std::env::split_paths(&paths)
             .filter(|dir| dir.is_absolute())
             .map(|dir| dir.join("berth"))
             .find(|candidate| is_executable(candidate))
     });
-    let same = match (on_path, &exe) {
-        (Some(found), Some(exe)) => match (fs::canonicalize(found), fs::canonicalize(exe)) {
-            (Ok(a), Ok(b)) => a == b,
-            _ => false,
-        },
-        _ => false,
-    };
-    let emitted = match &exe_text {
-        Some(path) if !same => shell_quote(path),
-        _ => "berth".to_string(),
-    };
-    (emitted, exe_text)
+    if let Some(found) = on_path
+        && matches!((fs::canonicalize(found), fs::canonicalize(exe)), (Ok(a), Ok(b)) if a == b)
+    {
+        "berth".into()
+    } else {
+        shell_quote(exe)
+    }
 }
 
 fn is_executable(path: &Path) -> bool {

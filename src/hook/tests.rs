@@ -16,7 +16,7 @@ shared = [
 ]
 
 [project.default]
-exclusive = ["hyperfine", "cargo bench"]
+exclusive = ["hyperfine", "cargo bench", "xargs --exclusive-test"]
 no_cache = ["scripts/cold-build.sh"]
 
 [project.mara]
@@ -56,7 +56,7 @@ fn decide_with(prefix: &str, self_path: &str, cwd: &str, command: &str) -> Decis
         home: Some(PathBuf::from("/home/me")),
         project_of: &project_of,
         explain: false,
-        prefix: prefix.into(),
+        prefix: prefix.to_owned().into(),
         self_path: Some(self_path.into()),
     };
     analyze(&cx, command)
@@ -163,6 +163,8 @@ const TABLE: &[(&str, &str, Expect)] = &[
     (APP, "timeout 600 berth cargo test", Pass),
     (APP, "bash -c 'berth cargo test'", Pass),
     (APP, "for p in a b; do berth cargo test -p $p; done", Pass),
+    (APP, "xargs --exclusive-test cargo test", Refuse("berth --exclusive xargs --exclusive-test cargo test")),
+    (APP, "cargo test 'oops && echo --help", Refuse("berth cargo test")),
     (APP, "ls | berth xargs -n1 cargo test -p", Pass),
     (APP, "BERTH_BYPASS=1 cargo test", Pass),
     (APP, "env BERTH_BYPASS=1 cargo test", Pass),
@@ -581,7 +583,7 @@ fn example_configuration() {
             home: None,
             project_of: &project_of,
             explain: false,
-            prefix: "berth".into(),
+            prefix: "berth".to_owned().into(),
             self_path: None,
         };
         match analyze(&cx, command) {
@@ -623,6 +625,7 @@ fn example_configuration() {
     exclusive("nx-rust", "nx affected --targets=bench");
     exclusive("nx-rust", "cargo bench -p benched");
     exclusive("nx-rust", "time cargo affected status");
+    exclusive("nx-rust", "time berth cargo affected status");
     exclusive("nx-rust", "hyperfine 'cargo affected status'");
     shared("nx-rust", "pnpm nx run-many -t build lint test");
     shared("nx-rust", "pnpm nx e2e nx-rust-e2e");

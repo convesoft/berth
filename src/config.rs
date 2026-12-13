@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     /// Heavy commands that may run at once, machine-wide.
+    #[serde(deserialize_with = "positive_slots")]
     pub slots: u32,
     /// A shared-slot wait runs the command anyway after this many seconds.
     pub wait_shared_secs: u64,
@@ -75,6 +76,14 @@ pub struct Project {
     pub skip: Vec<String>,
     /// Command patterns that are cold-build measurements: the hook adds `--no-cache`.
     pub no_cache: Vec<String>,
+}
+
+fn positive_slots<'de, D: serde::Deserializer<'de>>(input: D) -> Result<u32, D::Error> {
+    let slots = u32::deserialize(input)?;
+    if slots == 0 {
+        return Err(serde::de::Error::custom("slots must be at least 1"));
+    }
+    Ok(slots)
 }
 
 impl Default for Config {

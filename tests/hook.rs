@@ -209,6 +209,8 @@ fn bad_configuration_or_arguments_change_nothing() {
     let dir = Dir::new();
     let hook = Hook::new(&dir).config("slots = \"four\"\n");
     assert!(hook.bash("claude", "c", &dir.0, "cargo test").is_none());
+    let hook = Hook::new(&dir).config("slots = 0\nexclusive = ['cargo test']");
+    assert!(hook.bash("codex", "c", &dir.0, "cargo test").is_none());
     let hook = Hook::new(&dir).config("heavy = [");
     assert!(hook.bash("codex", "c", &dir.0, "cargo test").is_none());
     for args in [&["cursor"][..], &[][..], &["claude", "extra"][..]] {
@@ -732,7 +734,16 @@ fn invalid_checkout_files_are_ignored_and_machine_rules_still_apply() {
         assert_eq!(hook.bash("claude", "bad", &dir.0, "test"), None);
         assert!(hook.bash("claude", "bad", &dir.0, "local").is_some());
     }
+    std::fs::write(
+        &file,
+        format!("exclusive = ['test']\n#{}", "a".repeat(65536)),
+    )
+    .unwrap();
+    assert_eq!(hook.bash("claude", "bad", &dir.0, "test"), None);
     std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    assert_eq!(hook.bash("claude", "bad", &dir.0, "test"), None);
+    std::fs::remove_dir(&file).unwrap();
     std::fs::write(dir.path("elsewhere"), "exclusive = ['test']").unwrap();
     std::os::unix::fs::symlink(dir.path("elsewhere"), &file).unwrap();
     assert_eq!(hook.bash("claude", "bad", &dir.0, "test"), None);
@@ -779,8 +790,40 @@ fn explain_reports_the_same_rules_and_rewrite_without_executing_the_command() {
     );
     assert!(explain(&["berth -x cold"]).contains("Decision: exclusive"));
     assert!(explain(&["cold && pnpm checks"]).contains("Decision: shared and exclusive"));
+    let report = explain(&["bash -c 'pnpm checks'"]);
+    assert!(!report.contains("No matching rule"));
+    assert_eq!(report.matches("Decision:").count(), 1);
+    let report = explain(&["berth --exclusive --no-cache pnpm checks"]);
+    assert!(report.contains("Decision: already wrapped") && report.contains("Project:"));
     assert!(explain(&["touch marker"]).contains("No matching rule"));
     assert!(explain(&["for item in a; do pnpm checks; done"]).contains("Decision: refuse"));
     assert!(!dir.path("marker").exists());
     assert!(!dir.path("runtime").exists());
+}
+
+#[test]
+fn example_checkouts_keep_help_and_version_requests_out_of_the_queue() {
+    let dir = Dir::new();
+    std::fs::create_dir_all(dir.path(".git")).unwrap();
+    std::fs::write(dir.path(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let hook = Hook::new(&dir).config(include_str!("../examples/config.toml"));
+    for rules in [
+        include_str!("../examples/mara.toml"),
+        include_str!("../examples/zban.toml"),
+        include_str!("../examples/nx-rust.toml"),
+    ] {
+        std::fs::write(dir.path(".berth.toml"), rules).unwrap();
+        assert!(
+            hook.bash("claude", "examples", &dir.0, "cargo bench")
+                .is_some()
+        );
+        for cmd in [
+            "cargo test -h",
+            "nx build --help",
+            "hyperfine --version",
+            "cargo bench --help",
+        ] {
+            assert_eq!(hook.bash("claude", "examples", &dir.0, cmd), None);
+        }
+    }
 }
