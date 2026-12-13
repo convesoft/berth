@@ -33,7 +33,7 @@
 //! command. A value that is not configured is set back to systemd's default (`infinity`, weight
 //! 100), so that removing it from the configuration takes effect too.
 
-mod busctl;
+pub(crate) mod busctl;
 
 use crate::config::Config;
 use std::path::{Path, PathBuf};
@@ -91,7 +91,7 @@ fn enter_scope(cfg: &Config, project: &str, argv: &[String]) -> Result<(), Strin
 }
 
 /// This process's cgroup (v2) path, such as `/user.slice/…/app.slice/x.scope`.
-fn own_cgroup() -> Option<String> {
+pub(crate) fn own_cgroup() -> Option<String> {
     let text = std::fs::read_to_string("/proc/self/cgroup").ok()?;
     text.lines()
         .find_map(|l| l.strip_prefix("0::"))
@@ -308,7 +308,7 @@ fn cgroup_limit_is(file: Option<PathBuf>, want: Limit) -> bool {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Limit {
+pub(crate) enum Limit {
     Max,
     Bytes(u64),
 }
@@ -325,7 +325,7 @@ impl Limit {
 
 /// A memory limit in systemd syntax: empty or `infinity`, bytes with an optional K, M, G, T, P
 /// or E suffix (base 1024, fractions allowed), or a percentage of physical memory.
-fn parse_limit(text: &str) -> Option<Limit> {
+pub(crate) fn parse_limit(text: &str) -> Option<Limit> {
     let text = text.trim();
     if text.is_empty() || text == "infinity" {
         return Some(Limit::Max);
@@ -389,7 +389,7 @@ fn page_size() -> u64 {
     }
 }
 
-fn physical_memory() -> Option<u64> {
+pub(crate) fn physical_memory() -> Option<u64> {
     let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
     (pages > 0).then(|| pages as u64 * page_size())
 }
