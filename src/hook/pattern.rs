@@ -1,4 +1,4 @@
-//! The pattern language of `heavy`, `light` and `exclusive` (README.md, "Command patterns").
+//! The pattern language for command rules (README.md, "Command patterns").
 //!
 //! A pattern is a list of words separated by whitespace. The first word matches the program,
 //! the others match later words of the command in the same order, with any words in between.
@@ -8,6 +8,7 @@
 
 #[derive(Debug, Clone)]
 pub struct Pattern {
+    pub text: String,
     program: Glob,
     before: Vec<Glob>,
     after: Option<Vec<Glob>>,
@@ -28,6 +29,7 @@ impl Pattern {
             }
         }
         Some(Pattern {
+            text: text.into(),
             program,
             before,
             after,
@@ -108,41 +110,33 @@ impl Glob {
 /// cannot make the hook slow.
 fn expand_braces(word: &str) -> Vec<String> {
     let mut out = Vec::new();
-    expand_into(word, &mut out);
+    expand_into(word, 0, &mut out, 0);
     out
 }
 
-fn expand_into(word: &str, out: &mut Vec<String>) {
-    const LIMIT: usize = 256;
-    if out.len() >= LIMIT {
-        return;
-    }
-    let Some(open) = word.find('{') else {
-        out.push(word.to_string());
-        return;
-    };
-    let Some(close) = word[open..].find('}').map(|i| open + i) else {
-        out.push(word.to_string());
-        return;
-    };
-    let inner = &word[open + 1..close];
-    if !inner.contains(',') {
-        // Not a group: keep `{x}` as it is and expand what follows.
-        let mut rest = Vec::new();
-        expand_into(&word[close + 1..], &mut rest);
-        for r in rest {
-            if out.len() < LIMIT {
-                out.push(format!("{}{r}", &word[..=close]));
+fn expand_into(word: &str, mut from: usize, out: &mut Vec<String>, depth: usize) {
+    // Limit both the number of expanded words and recursion on untrusted checkout rules.
+    while depth < 32
+        && let Some(open) = word[from..].find('{').map(|i| from + i)
+    {
+        let Some(close) = word[open..].find('}').map(|i| open + i) else {
+            break;
+        };
+        let inner = &word[open + 1..close];
+        if !inner.contains(',') {
+            from = close + 1;
+            continue;
+        }
+        for alternative in inner.split(',') {
+            let expanded = format!("{}{alternative}{}", &word[..open], &word[close + 1..]);
+            expand_into(&expanded, open + alternative.len(), out, depth + 1);
+            if out.len() >= 256 {
+                break;
             }
         }
         return;
     }
-    for alternative in inner.split(',') {
-        expand_into(
-            &format!("{}{alternative}{}", &word[..open], &word[close + 1..]),
-            out,
-        );
-    }
+    out.push(word.to_string());
 }
 
 /// `*` and `?` matching with backtracking to the last `*`, linear in practice.
@@ -229,6 +223,8 @@ mod tests {
         assert!(!m("{pnpm,yarn} {dev,start}", "npm start"));
         assert!(m("ca?go b*", "cargo build"));
         assert!(m("make {x}", "make {x}"));
+        assert!(m("make {x}{a,b}", "make {x}b"));
+        assert_eq!(super::expand_braces(&"{a,b}".repeat(64)).len(), 256);
         assert!(m("make {x", "make {x"));
     }
 

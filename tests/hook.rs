@@ -46,7 +46,7 @@ impl<'a> Hook<'a> {
             dir,
             // No `berth` on this PATH: the hook must name itself by its path.
             path: "/usr/bin:/bin".into(),
-            config: None,
+            config: Some(r#"shared = ["cargo {test,build}", "pnpm test"]"#.into()),
         }
     }
 
@@ -209,10 +209,13 @@ fn bad_configuration_or_arguments_change_nothing() {
     let dir = Dir::new();
     let hook = Hook::new(&dir).config("slots = \"four\"\n");
     assert!(hook.bash("claude", "c", &dir.0, "cargo test").is_none());
+    let hook = Hook::new(&dir).config("slots = 0\nexclusive = ['cargo test']");
+    assert!(hook.bash("codex", "c", &dir.0, "cargo test").is_none());
     let hook = Hook::new(&dir).config("heavy = [");
     assert!(hook.bash("codex", "c", &dir.0, "cargo test").is_none());
     for args in [&["cursor"][..], &[][..], &["claude", "extra"][..]] {
-        let out = Hook::new(&dir).run(args, "{}");
+        // Usage errors return before reading stdin. Writing an event races the child exiting.
+        let out = Hook::new(&dir).run(args, "");
         assert!(out.status.success(), "{args:?}");
         assert!(out.stdout.is_empty());
         assert!(String::from_utf8_lossy(&out.stderr).starts_with("berth: "));
@@ -297,7 +300,7 @@ fn measurements_get_exclusive_from_the_configuration() {
         "light = [\"cargo test --no-run\"]\n\
          [project.default]\n\
          exclusive = [\"cargo test --test performance --release\", \"hyperfine\"]\n\
-         heavy = [\"scripts/verify.sh\"]\n",
+         heavy = [\"scripts/verify.sh\", \"cargo test\"]\n",
     );
     let command = |c: &str| {
         hook.bash("codex", "m", &dir.0, c)
@@ -332,7 +335,7 @@ fn cold_builds_get_no_cache_from_the_configuration() {
     let dir = Dir::new();
     // As above, `[project.default]` is the project table of the temporary directory.
     let hook = Hook::new(&dir).config(
-        "[project.default]\n\
+        "shared = [\"cargo test\"]\n[project.default]\n\
          exclusive = [\"cargo build --release\"]\n\
          no_cache = [\"cargo build\", \"status\"]\n",
     );
@@ -381,7 +384,8 @@ fn cold_builds_get_no_cache_from_the_configuration() {
 #[test]
 fn the_agent_learns_about_no_cache() {
     let dir = Dir::new();
-    let hook = Hook::new(&dir).config("[project.default]\nno_cache = [\"cargo build\"]\n");
+    let hook = Hook::new(&dir)
+        .config("shared = [\"cargo test\"]\n[project.default]\nno_cache = [\"cargo build\"]\n");
     let context = |command: &str| {
         output(&hook.bash("claude", "nc", &dir.0, command))["additionalContext"]
             .as_str()
@@ -593,7 +597,8 @@ fn antigravity_finds_the_project_where_the_command_runs() {
     std::fs::create_dir_all(mara.join(".git")).unwrap();
     std::fs::write(mara.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
     std::fs::create_dir_all(&elsewhere).unwrap();
-    let hook = Hook::new(&dir).config("[project.mara]\nexclusive = [\"cargo build\"]\n");
+    let hook = Hook::new(&dir)
+        .config("shared = [\"cargo build\"]\n[project.mara]\nexclusive = [\"cargo build\"]\n");
     let line = |args: Value, cwd: Option<&Path>, workspaces: &[&Path]| {
         agy(&hook, &agy_event(args, cwd, workspaces)).map(|a| a["overwrite"]["CommandLine"].clone())
     };
@@ -621,4 +626,205 @@ fn antigravity_finds_the_project_where_the_command_runs() {
         line(agy_command("cargo build"), None, &[&elsewhere, &mara]),
         shared
     );
+}
+
+#[test]
+fn no_rules_leave_even_unsafe_shell_constructs_alone() {
+    let dir = Dir::new();
+    let mut hook = Hook::new(&dir);
+    hook.config = None;
+    for command in [
+        "cargo test",
+        "cargo build --release",
+        "pnpm nx run-many -t test",
+        "pnpm run checks",
+        "for f in a b; do cargo test; done",
+        "cargo test '",
+    ] {
+        assert_eq!(hook.bash("codex", "pass", &dir.0, command), None);
+    }
+    std::fs::write(dir.path(".berth.toml"), r#"shared = ["cargo test"]"#).unwrap();
+    // A rules file outside a checkout, or in a subdirectory, has no effect.
+    assert_eq!(hook.bash("codex", "pass", &dir.0, "cargo test"), None);
+}
+
+#[test]
+fn machine_matches_win_over_checkout_rules_and_all_other_commands_pass() {
+    let dir = Dir::new();
+    std::fs::create_dir_all(dir.path("demo/.git")).unwrap();
+    std::fs::write(dir.path("demo/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(
+        dir.path("demo/.berth.toml"),
+        r#"
+        skip = ["cargo bench", "cargo test -p fast"]
+        exclusive = ["cargo test", "cargo build"]
+        shared = ["cargo test", "cargo clippy"]
+        no_cache = ["cargo build", "cargo clean", "cargo test --release"]
+    "#,
+    )
+    .unwrap();
+    let hook = Hook::new(&dir).config(
+        r#"
+        shared = ["cargo build"]
+        skip = ["cargo clippy"]
+        [project.demo]
+        exclusive = ["cargo bench"]
+    "#,
+    );
+    for (command, prefix) in [
+        ("cargo build", Some("")),
+        ("cargo clippy", None),
+        ("cargo bench", Some(" --exclusive")),
+        ("cargo test -p fast --release", None),
+        ("cargo test --release", Some(" --exclusive --no-cache")),
+        ("cargo clean", Some(" --no-cache")),
+        ("cargo check", None),
+    ] {
+        let response = hook.bash("codex", "test", &dir.path("demo"), command);
+        let got = response
+            .as_ref()
+            .map(|r| &r["hookSpecificOutput"]["updatedInput"]["command"]);
+        let expected = prefix.map(|flags| Value::String(format!("{}{flags} {command}", exe())));
+        assert_eq!(got, expected.as_ref(), "{command}");
+    }
+}
+
+#[test]
+fn cd_to_a_worktree_uses_its_own_rules_and_the_main_project_name() {
+    let dir = Dir::new();
+    std::fs::create_dir_all(dir.path("demo/.git/worktrees/topic")).unwrap();
+    std::fs::write(dir.path("demo/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(dir.path("demo/.git/worktrees/topic/commondir"), "../..\n").unwrap();
+    std::fs::create_dir_all(dir.path("topic/src")).unwrap();
+    std::fs::write(
+        dir.path("topic/.git"),
+        "gitdir: ../demo/.git/worktrees/topic\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path("demo/.berth.toml"), r#"skip = ["*"]"#).unwrap();
+    std::fs::write(dir.path("topic/src/.berth.toml"), r#"skip = ["*"]"#).unwrap();
+    std::fs::write(
+        dir.path("topic/.berth.toml"),
+        include_str!("../examples/mara.toml"),
+    )
+    .unwrap();
+    let hook = Hook::new(&dir).config("[project.demo]\nshared = [\"local-build\"]");
+    let command = "cd ../topic/src && pnpm run checks && local-build";
+    let answer = hook.bash("claude", "wt", &dir.path("demo"), command);
+    let e = exe();
+    assert_eq!(
+        output(&answer)["updatedInput"]["command"],
+        format!("cd ../topic/src && {e} --exclusive pnpm run checks && {e} local-build")
+    );
+}
+
+#[test]
+fn invalid_checkout_files_are_ignored_and_machine_rules_still_apply() {
+    let dir = Dir::new();
+    std::fs::create_dir_all(dir.path(".git")).unwrap();
+    std::fs::write(dir.path(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let file = dir.path(".berth.toml");
+    let hook = Hook::new(&dir).config("shared = [\"local\"]");
+    for extra in [
+        "slots = 32",
+        "[env]\nBAD = 'x'",
+        "heavy = ['other']",
+        "shared = [",
+    ] {
+        std::fs::write(&file, format!("exclusive = ['test']\n{extra}")).unwrap();
+        assert_eq!(hook.bash("claude", "bad", &dir.0, "test"), None);
+        assert!(hook.bash("claude", "bad", &dir.0, "local").is_some());
+    }
+    std::fs::write(
+        &file,
+        format!("exclusive = ['test']\n#{}", "a".repeat(65536)),
+    )
+    .unwrap();
+    assert_eq!(hook.bash("claude", "bad", &dir.0, "test"), None);
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    assert_eq!(hook.bash("claude", "bad", &dir.0, "test"), None);
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::write(dir.path("elsewhere"), "exclusive = ['test']").unwrap();
+    std::os::unix::fs::symlink(dir.path("elsewhere"), &file).unwrap();
+    assert_eq!(hook.bash("claude", "bad", &dir.0, "test"), None);
+}
+
+#[test]
+fn explain_reports_the_same_rules_and_rewrite_without_executing_the_command() {
+    let dir = Dir::new();
+    std::fs::create_dir_all(dir.path(".git")).unwrap();
+    std::fs::write(dir.path(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(
+        dir.path(".berth.toml"),
+        "exclusive = ['pnpm checks']\nno_cache = ['pnpm checks', 'cold']",
+    )
+    .unwrap();
+    std::fs::write(dir.path("config.toml"), "skip = ['pnpm checks:fast']").unwrap();
+    let explain = |args: &[&str]| {
+        let out = Command::new(BERTH)
+            .current_dir(&dir.0)
+            .arg("explain")
+            .args(args)
+            .env("BERTH_CONFIG", dir.path("config.toml"))
+            .env("BERTH_RUNTIME_DIR", dir.path("runtime"))
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let report = explain(&["--", "pnpm", "run", "checks", "with spaces"]);
+    for part in [
+        "Decision: exclusive",
+        "Matched: exclusive = \"pnpm checks\"",
+        "Matched: no_cache",
+        ".berth.toml",
+        "--exclusive --no-cache pnpm run checks 'with spaces'",
+    ] {
+        assert!(report.contains(part), "{report}");
+    }
+    let report = explain(&["pnpm checks:fast"]);
+    assert!(
+        report.contains("Decision: skip") && report.contains("config.toml"),
+        "{report}"
+    );
+    assert!(explain(&["berth -x cold"]).contains("Decision: exclusive"));
+    assert!(explain(&["cold && pnpm checks"]).contains("Decision: shared and exclusive"));
+    let report = explain(&["bash -c 'pnpm checks'"]);
+    assert!(!report.contains("No matching rule"));
+    assert_eq!(report.matches("Decision:").count(), 1);
+    let report = explain(&["berth --exclusive --no-cache pnpm checks"]);
+    assert!(report.contains("Decision: already wrapped") && report.contains("Project:"));
+    assert!(explain(&["touch marker"]).contains("No matching rule"));
+    assert!(explain(&["for item in a; do pnpm checks; done"]).contains("Decision: refuse"));
+    assert!(!dir.path("marker").exists());
+    assert!(!dir.path("runtime").exists());
+}
+
+#[test]
+fn example_checkouts_keep_help_and_version_requests_out_of_the_queue() {
+    let dir = Dir::new();
+    std::fs::create_dir_all(dir.path(".git")).unwrap();
+    std::fs::write(dir.path(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let hook = Hook::new(&dir).config(include_str!("../examples/config.toml"));
+    for rules in [
+        include_str!("../examples/mara.toml"),
+        include_str!("../examples/zban.toml"),
+        include_str!("../examples/nx-rust.toml"),
+    ] {
+        std::fs::write(dir.path(".berth.toml"), rules).unwrap();
+        assert!(
+            hook.bash("claude", "examples", &dir.0, "cargo bench")
+                .is_some()
+        );
+        for cmd in [
+            "cargo test -h",
+            "nx build --help",
+            "hyperfine --version",
+            "cargo bench --help",
+        ] {
+            assert_eq!(hook.bash("claude", "examples", &dir.0, cmd), None);
+        }
+    }
 }

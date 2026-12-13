@@ -40,3 +40,17 @@ fn a_measurement_with_a_non_utf8_argument_does_not_run() {
     assert_eq!(out.status.code(), Some(75));
     assert!(out.stdout.is_empty());
 }
+
+#[test]
+fn non_utf8_subcommand_arguments_never_start_an_external_program() {
+    for name in ["doctor", "sync", "explain"] {
+        let out = berth()
+            .arg(name)
+            .arg(OsStr::from_bytes(b"\xff"))
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty());
+        assert!(out.stderr.starts_with(b"berth: expected UTF-8"));
+    }
+}

@@ -1,0 +1,20 @@
+# Zban. Copy to .berth.toml in the repository root.
+skip = ["* {--help,-h,--version,-V}"]
+shared = [
+  "cargo {build,b,check,c,clippy,test,t,doc,d,rustc,run,r}",
+  "cargo nextest run",
+  "nx {build,test,lint,e2e,run-many,affected}",
+  "nx run *:{build,test,lint,e2e}",
+  "nx run *:{build,test,lint,e2e}:*",
+  "pnpm {test,build,lint,checks:fast}",
+  "pnpm checks",
+]
+exclusive = [
+  "cargo bench",
+  "nx bench",
+  "nx *:bench",
+  "nx *:bench:*",
+  "nx {-t,--target,--targets} *bench*",
+  "nx {-t,--target,--targets}=*bench*",
+  "hyperfine",
+]

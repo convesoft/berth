@@ -1,17 +1,22 @@
 //! The analysis as a table of commands and expected answers, rendered for every harness.
 
-use super::analyze::{Context, Decision, Patterns, analyze};
+use super::analyze::{Context, Decision, analyze};
+use super::policy::Patterns;
 use super::{Harness, antigravity_cwd, context, render, render_antigravity, session_note};
 use crate::config::Config;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 const CONFIG: &str = r#"
-light = ["scripts/verify.sh check"]
-heavy = ["tools/build-all", "status"]
+skip = ["scripts/verify.sh check", "* {--help,-h,--version,-V}"]
+shared = [
+    "tools/build-all", "status", "cargo {build,check,test,clippy}", "pnpm {test,build}",
+    "nx {test,run-many,affected}", "tsc", "jest", "npm {build,test}", "yarn lint",
+    "bun test", "vitest run", "make",
+]
 
 [project.default]
-exclusive = ["hyperfine", "cargo bench"]
+exclusive = ["hyperfine", "cargo bench", "xargs --exclusive-test"]
 no_cache = ["scripts/cold-build.sh"]
 
 [project.mara]
@@ -33,12 +38,13 @@ enum Expect {
 }
 use Expect::*;
 
-fn project_of(dir: &Path) -> String {
-    if dir.starts_with(MARA) {
-        "mara".into()
+fn project_of(dir: &Path) -> (String, Option<PathBuf>) {
+    let name = if dir.starts_with(MARA) {
+        "mara"
     } else {
-        "misc".into()
-    }
+        "misc"
+    };
+    (name.into(), None)
 }
 
 fn decide_with(prefix: &str, self_path: &str, cwd: &str, command: &str) -> Decision {
@@ -49,7 +55,8 @@ fn decide_with(prefix: &str, self_path: &str, cwd: &str, command: &str) -> Decis
         cwd: PathBuf::from(cwd),
         home: Some(PathBuf::from("/home/me")),
         project_of: &project_of,
-        prefix: prefix.into(),
+        explain: false,
+        prefix: prefix.to_owned().into(),
         self_path: Some(self_path.into()),
     };
     analyze(&cx, command)
@@ -156,6 +163,8 @@ const TABLE: &[(&str, &str, Expect)] = &[
     (APP, "timeout 600 berth cargo test", Pass),
     (APP, "bash -c 'berth cargo test'", Pass),
     (APP, "for p in a b; do berth cargo test -p $p; done", Pass),
+    (APP, "xargs --exclusive-test cargo test", Refuse("berth --exclusive xargs --exclusive-test cargo test")),
+    (APP, "cargo test 'oops && echo --help", Refuse("berth cargo test")),
     (APP, "ls | berth xargs -n1 cargo test -p", Pass),
     (APP, "BERTH_BYPASS=1 cargo test", Pass),
     (APP, "env BERTH_BYPASS=1 cargo test", Pass),
@@ -557,21 +566,24 @@ fn subcommands_are_those_of_main() {
 
 #[test]
 fn example_configuration() {
-    let cfg: Config = toml::from_str(include_str!("../../examples/config.toml")).unwrap();
-    let patterns = Patterns::new(&cfg);
-    let project_of = |dir: &Path| {
-        dir.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("misc")
-            .to_string()
-    };
+    let _: Config = toml::from_str(include_str!("../../examples/config.toml")).unwrap();
     let decide = |project: &str, command: &str| {
+        let config = match project {
+            "mara" => include_str!("../../examples/mara.toml"),
+            "nx-rust" => include_str!("../../examples/nx-rust.toml"),
+            "zban" => include_str!("../../examples/zban.toml"),
+            _ => "",
+        };
+        let _: crate::config::CheckoutRules = toml::from_str(config).unwrap();
+        let cfg: Config = toml::from_str(config).unwrap();
+        let patterns = Patterns::new(&cfg);
         let cx = Context {
             patterns: &patterns,
             cwd: PathBuf::from("/src").join(project),
             home: None,
             project_of: &project_of,
-            prefix: "berth".into(),
+            explain: false,
+            prefix: "berth".to_owned().into(),
             self_path: None,
         };
         match analyze(&cx, command) {
@@ -613,13 +625,31 @@ fn example_configuration() {
     exclusive("nx-rust", "nx affected --targets=bench");
     exclusive("nx-rust", "cargo bench -p benched");
     exclusive("nx-rust", "time cargo affected status");
+    exclusive("nx-rust", "time berth cargo affected status");
     exclusive("nx-rust", "hyperfine 'cargo affected status'");
     shared("nx-rust", "pnpm nx run-many -t build lint test");
     shared("nx-rust", "pnpm nx e2e nx-rust-e2e");
     shared("nx-rust", "pnpm nx test benched");
     assert_eq!(decide("nx-rust", "pnpm nx format:check --all"), "");
     assert_eq!(decide("nx-rust", "pnpm nx local-registry"), "");
-    exclusive("scratch", "time cargo affected collect --diff");
-    exclusive("scratch", "cargo bench");
-    shared("scratch", "cargo test --release");
+    for project in ["mara", "nx-rust", "zban"] {
+        exclusive(project, "pnpm nx bench core");
+        exclusive(project, "pnpm nx run core:bench");
+        exclusive(project, "pnpm nx affected -t=test,bench");
+    }
+    for command in [
+        "pnpm run checks",
+        "pnpm nx run mara:test:performance",
+        "nx run mara:test -c performance",
+        "pnpm nx run mara:test --configuration=performance",
+        "nx test mara --configuration performance",
+        "pnpm nx test mara -c=performance",
+        "nx test mara -c performance",
+    ] {
+        exclusive("mara", command);
+    }
+    shared("mara", "pnpm checks:fast");
+    shared("zban", "cargo check --workspace");
+    shared("zban", "pnpm nx run-many -t test");
+    assert_eq!(decide("scratch", "cargo test --release"), "");
 }

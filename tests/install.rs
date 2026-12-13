@@ -180,7 +180,11 @@ fn assert_ok(out: &Output) {
 
 /// True when `codex app-server` can be started; a test that needs it prints why it skips.
 fn codex_available(test: &str) -> bool {
+    let f = Fixture::new();
     let ok = Command::new("codex")
+        .env("CODEX_HOME", f.path("codex"))
+        .env("BERTH_CONFIG", f.path("config/berth/config.toml"))
+        .env("BERTH_RUNTIME_DIR", f.path("runtime"))
         .arg("--version")
         .output()
         .is_ok_and(|o| o.status.success());
@@ -646,7 +650,7 @@ fn without_codex_the_codex_step_is_skipped_and_the_install_is_incomplete() {
     f.write("codex/hooks.json", HOOKS_JSON);
     let out = f
         .command(&["install"])
-        .env("PATH", "/usr/bin:/bin")
+        .env("PATH", f.path("bin"))
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
@@ -808,7 +812,7 @@ fn the_defaults_lie_under_home() {
     fs::create_dir_all(home.join(".gemini")).unwrap();
     let profile = home.join(".t3/userdata/providers/antigravity/0abc");
     fs::create_dir_all(profile.join("config")).unwrap();
-    let out = run(&["install", "--no-codex"]);
+    let out = run(&["install", "--no-codex", "--agy-profiles=symlink"]);
     assert_ok(&out);
     assert!(home.join(".local/bin/berth").is_file());
     for dir in [home.join(".gemini"), profile.clone()] {
@@ -853,6 +857,9 @@ fn usage_errors_exit_2_and_change_nothing() {
     let before = f.snapshot();
     for args in [
         vec!["install", "--bogus"],
+        vec!["sync", "--agy-profiles=invalid"],
+        vec!["uninstall", "--agy-profiles=symlink"],
+        vec!["doctor", "--config", "x"],
         vec!["uninstall", "--config", "x"],
         vec!["install", "--bin-dir="],
         vec!["install", "--no-antigravity=1"],
@@ -867,7 +874,9 @@ fn usage_errors_exit_2_and_change_nothing() {
             .env("CODEX_HOME", f.path("codex"))
             .env("GEMINI_HOME", f.path("gemini"))
             .env("T3CODE_HOME", f.path("t3"))
-            .env("PATH", "/usr/bin:/bin")
+            .env("BERTH_CONFIG", f.path("config/berth/config.toml"))
+            .env("BERTH_RUNTIME_DIR", f.path("runtime"))
+            .env("PATH", f.path("bin"))
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(2), "{args:?}");
@@ -898,7 +907,12 @@ fn antigravity_hooks_go_into_the_gemini_dir_and_every_t3_profile() {
     let b = f.profile("bb22");
     // A profile folder without `config` is not one that agy has used.
     fs::create_dir_all(f.path("t3/userdata/providers/antigravity/cc33/antigravity-acp")).unwrap();
-    let out = f.run(&["install", "--no-claude", "--no-codex"]);
+    let out = f.run(&[
+        "install",
+        "--no-claude",
+        "--no-codex",
+        "--agy-profiles=separate",
+    ]);
     assert_ok(&out);
     let text = stdout(&out);
     for dir in ["gemini", a.as_str(), b.as_str()] {
@@ -937,7 +951,12 @@ fn antigravity_hooks_go_into_the_gemini_dir_and_every_t3_profile() {
     );
 
     let before = f.snapshot();
-    let again = f.run(&["install", "--no-claude", "--no-codex"]);
+    let again = f.run(&[
+        "install",
+        "--no-claude",
+        "--no-codex",
+        "--agy-profiles=separate",
+    ]);
     assert_ok(&again);
     assert_eq!(f.snapshot(), before);
     assert!(
@@ -991,7 +1010,13 @@ fn antigravity_keeps_other_named_hooks_and_comes_back_byte_for_byte() {
     let file = format!("{profile}/config/hooks.json");
     f.write(&file, original);
     let before = f.snapshot();
-    let dry = f.run(&["install", "--dry-run", "--no-claude", "--no-codex"]);
+    let dry = f.run(&[
+        "install",
+        "--dry-run",
+        "--no-claude",
+        "--no-codex",
+        "--agy-profiles=separate",
+    ]);
     assert_ok(&dry);
     assert_eq!(f.snapshot(), before);
     let text = stdout(&dry);
@@ -1001,7 +1026,12 @@ fn antigravity_keeps_other_named_hooks_and_comes_back_byte_for_byte() {
         "{text}"
     );
 
-    assert_ok(&f.run(&["install", "--no-claude", "--no-codex"]));
+    assert_ok(&f.run(&[
+        "install",
+        "--no-claude",
+        "--no-codex",
+        "--agy-profiles=separate",
+    ]));
     let installed = f.json(&file);
     let keys: Vec<&str> = installed
         .as_object()
@@ -1052,7 +1082,12 @@ fn a_berth_hook_of_someone_else_is_left_alone_and_reported() {
     let foreign = "{\n  \"berth\": {\n    \"Stop\": [\n      {\n        \"command\": \"notify-berth-crew\"\n      }\n    ]\n  }\n}\n";
     f.write("gemini/config/hooks.json", foreign);
     let profile = f.profile("aa11");
-    let out = f.run(&["install", "--no-claude", "--no-codex"]);
+    let out = f.run(&[
+        "install",
+        "--no-claude",
+        "--no-codex",
+        "--agy-profiles=separate",
+    ]);
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
     let err = stderr(&out);
     assert!(
@@ -1137,7 +1172,12 @@ fn an_antigravity_hooks_file_that_is_a_symlink_is_changed_where_it_points() {
         f.path(&format!("{profile}/config/hooks.json")),
     )
     .unwrap();
-    assert_ok(&f.run(&["install", "--no-claude", "--no-codex"]));
+    assert_ok(&f.run(&[
+        "install",
+        "--no-claude",
+        "--no-codex",
+        "--agy-profiles=separate",
+    ]));
     assert!(
         fs::symlink_metadata(f.path(&format!("{profile}/config/hooks.json")))
             .unwrap()
@@ -1150,4 +1190,311 @@ fn an_antigravity_hooks_file_that_is_a_symlink_is_changed_where_it_points() {
     );
     assert_ok(&f.run(&["uninstall", "--no-claude", "--no-codex"]));
     assert_eq!(f.read("dotfiles/hooks.json"), "{}\n");
+}
+
+#[test]
+fn sync_links_new_profiles_and_uninstall_keeps_the_shared_file() {
+    let f = Fixture::new();
+    let main = "gemini/config/hooks.json";
+    let original = "{\n  \"other\": {}\n}\n";
+    f.write(main, original);
+    assert_ok(&f.run(&["install", "--no-codex"]));
+    let profile = f.profile("new");
+    let file = f.path(&format!("{profile}/config/hooks.json"));
+    let before = f.snapshot();
+    let dry = f.run(&["sync", "--no-codex", "--dry-run"]);
+    assert_ok(&dry);
+    assert!(stdout(&dry).contains("pending"));
+    assert!(stdout(&dry).contains("recommended"));
+    assert_eq!(f.snapshot(), before);
+    let unattended = f.run(&["sync", "--no-codex"]);
+    assert_eq!(unattended.status.code(), Some(1));
+    assert!(stderr(&unattended).contains("--agy-profiles"));
+    assert_eq!(f.snapshot(), before);
+    assert_ok(&f.run(&["sync", "--no-codex", "--agy-profiles=skip"]));
+    assert!(!file.exists());
+    let dry = f.run(&["sync", "--no-codex", "--dry-run", "--agy-profiles=symlink"]);
+    assert_ok(&dry);
+    assert!(stdout(&dry).contains("symlink"));
+    assert_eq!(f.snapshot(), before);
+    assert_ok(&f.run(&["sync", "--no-codex", "--agy-profiles", "symlink"]));
+    assert_eq!(fs::read_link(&file).unwrap(), f.path(main));
+    assert_eq!(agy_hooks(&f, &profile)["berth"], berth_agy_entry(&f));
+    let installed = f.snapshot();
+    assert_ok(&f.run(&["sync", "--no-codex"]));
+    assert_eq!(f.snapshot(), installed);
+    assert_ok(&f.run(&["uninstall", "--no-codex"]));
+    assert_eq!(fs::read_link(&file).unwrap(), f.path(main));
+    assert_eq!(f.read(main), original);
+}
+
+#[test]
+fn symlink_policy_does_not_replace_an_existing_file_or_a_valid_symlink() {
+    let f = Fixture::new();
+    let a = format!("{}/config/hooks.json", f.profile("a"));
+    let b = format!("{}/config/hooks.json", f.profile("b"));
+    f.write(&a, "{\"existing\":{}}\n");
+    f.write("other.json", "{}\n");
+    std::os::unix::fs::symlink(f.path("other.json"), f.path(&b)).unwrap();
+    let out = f.run(&["sync", "--no-codex", "--agy-profiles=symlink"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("cannot be replaced"));
+    assert_eq!(f.read(&a), "{\"existing\":{}}\n");
+    assert_eq!(f.read(&b), "{}\n");
+    assert_eq!(fs::read_link(f.path(&b)).unwrap(), f.path("other.json"));
+    let out = f.run(&["sync", "--no-codex"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("already exists"));
+    assert!(stderr(&out).contains("other.json"));
+    assert_ok(&f.run(&["sync", "--no-codex", "--agy-profiles=separate"]));
+    assert_ok(&f.run(&["sync", "--no-codex"]));
+    assert_eq!(f.json(&a)["berth"], berth_agy_entry(&f));
+    assert_eq!(f.json(&b)["berth"], berth_agy_entry(&f));
+}
+
+#[test]
+fn dangling_link_requires_a_repair_decision() {
+    let f = Fixture::new();
+    let file = f.path(&format!("{}/config/hooks.json", f.profile("new")));
+    std::os::unix::fs::symlink("missing.json", &file).unwrap();
+    let out = f.run(&["install", "--no-codex"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("broken link"));
+    assert_eq!(fs::read_link(&file).unwrap(), Path::new("missing.json"));
+    let out = f.run(&["sync", "--no-codex", "--agy-profiles=separate"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(fs::read_link(&file).unwrap(), Path::new("missing.json"));
+    assert_ok(&f.run(&["sync", "--no-codex", "--agy-profiles=symlink"]));
+    assert_eq!(
+        fs::read_link(&file).unwrap(),
+        f.path("gemini/config/hooks.json")
+    );
+    assert!(file.is_file());
+}
+
+#[test]
+fn doctor_reports_problems_without_writing_to_the_installation() {
+    let f = Fixture::new();
+    f.write("config/berth/config.toml", "slots = \"many\"\n");
+    f.write("bin/berth", "old executable");
+    fs::set_permissions(f.path("bin/berth"), fs::Permissions::from_mode(0o755)).unwrap();
+    f.write("claude/settings.json", SETTINGS);
+    f.profile("new");
+    let before = f.snapshot();
+    let out = f
+        .command(&["doctor", "--no-codex"])
+        .env("BERTH_RUNTIME_DIR", f.path("bin/berth"))
+        .env("PATH", f.path("empty"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    for label in [
+        "config",
+        "binary",
+        "runtime",
+        "PATH",
+        "claude",
+        "antigravity",
+        "systemd",
+    ] {
+        assert!(
+            stderr(&out).contains(&format!("berth: {label}:")),
+            "{}",
+            stderr(&out)
+        );
+    }
+    assert_eq!(f.snapshot(), before);
+}
+
+#[test]
+fn doctor_rejects_an_unusable_queue() {
+    let f = Fixture::new();
+    f.write(
+        "config/berth/config.toml",
+        "slots = 0\n[env]\nCARGO_BUILD_JOBS = '0'\n",
+    );
+    let out = f.run(&["doctor", "--no-codex"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("slots must be at least 1"));
+    f.write(
+        "config/berth/config.toml",
+        "[env]\nCARGO_BUILD_JOBS = '0'\n",
+    );
+    let out = f.run(&["doctor", "--no-codex"]);
+    assert!(stderr(&out).contains("CARGO_BUILD_JOBS cannot be zero"));
+}
+
+#[test]
+fn doctor_checks_the_active_checkout_and_never_uses_its_rules_as_machine_settings() {
+    let f = Fixture::new();
+    f.write("project/.git/HEAD", "ref: refs/heads/main\n");
+    f.write("project/.berth.toml", "slots = 88\n");
+    f.write("config/berth/config.toml", "skip = [\"cargo build\"]\n");
+    let run = |cmd: &str| {
+        f.command(&[cmd, "--no-codex"])
+            .current_dir(f.path("project"))
+            .env("PATH", format!("{}:/usr/bin", f.path("bin").display()))
+            .output()
+            .unwrap()
+    };
+    assert_ok(&run("install"));
+    let before = f.snapshot();
+    let out = run("doctor");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("berth: rules:"), "{}", stderr(&out));
+    assert_eq!(f.snapshot(), before);
+    f.write("project/.berth.toml", "shared = [\"cargo test\"]\n");
+    let out = run("doctor");
+    for label in ["rules", "binary", "runtime", "PATH", "claude"] {
+        assert!(
+            stdout(&out).contains(&format!("{label:<7} ok")),
+            "{}",
+            stdout(&out)
+        );
+    }
+    if !stderr(&out).contains("berth: systemd:") {
+        assert_ok(&out);
+    }
+}
+
+#[test]
+fn doctor_validates_codex_trust_in_a_scratch_home() {
+    if !codex_available("doctor_validates_codex_trust") {
+        return;
+    }
+    let f = Fixture::new();
+    assert_ok(&f.run(&["install", "--no-claude"]));
+    let before = f.snapshot();
+    let out = f.run(&["doctor", "--no-claude"]);
+    assert!(stdout(&out).contains("codex   ok"), "{}", stderr(&out));
+    assert_eq!(f.snapshot(), before);
+    let config = f.read("codex/config.toml");
+    let alias = f.path("codex-link");
+    std::os::unix::fs::symlink(f.path("codex"), &alias).unwrap();
+    let out = f.run(&[
+        "doctor",
+        "--no-claude",
+        "--codex-home",
+        alias.to_str().unwrap(),
+    ]);
+    assert!(stdout(&out).contains("codex   ok"), "{}", stderr(&out));
+    f.write("codex/config.toml", &format!("{config}\nenabled = false\n"));
+    let out = f.run(&["doctor", "--no-claude"]);
+    assert!(
+        stderr(&out).contains("Codex hook is disabled"),
+        "{}",
+        stderr(&out)
+    );
+    f.write("codex/config.toml", "");
+    let out = f.run(&["doctor", "--no-claude"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("stale Codex trust"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn interactive_setup_accepts_sizing_and_offers_a_decision_per_profile() {
+    use std::io::Write;
+    use std::os::fd::FromRawFd;
+    use std::ptr::null_mut;
+
+    let f = Fixture::new();
+    let shared = format!("{}/config/hooks.json", f.profile("a"));
+    let separate = format!("{}/config/hooks.json", f.profile("b"));
+    let updated = format!("{}/config/hooks.json", f.profile("c"));
+    let skipped = format!("{}/config/hooks.json", f.profile("d"));
+    f.write(&updated, "{\"existing\":{}}\n");
+    f.write(&skipped, "{\"existing\":{}}\n");
+
+    // The prompts must not accept answers from a pipe. Give both stdin and stderr a real tty.
+    let (mut master, mut slave) = (-1, -1);
+    // SAFETY: openpty writes two distinct file descriptors on success. Each is owned once.
+    let (mut input, terminal) = unsafe {
+        assert_eq!(
+            libc::openpty(&mut master, &mut slave, null_mut(), null_mut(), null_mut()),
+            0
+        );
+        (fs::File::from_raw_fd(master), fs::File::from_raw_fd(slave))
+    };
+    // Default to the suggested hardware settings, link, create, update and skip, then EOF.
+    input.write_all(b"\n\nc\nu\n\n\x04").unwrap();
+    let dry = f
+        .command(&["sync", "--dry-run", "--no-codex"])
+        .stdin(terminal.try_clone().unwrap())
+        .stderr(terminal.try_clone().unwrap())
+        .output()
+        .unwrap();
+    assert_ok(&dry);
+    assert_eq!(stdout(&dry).matches("pending").count(), 4);
+    let out = f
+        .command(&["install", "--no-codex"])
+        .stdin(terminal.try_clone().unwrap())
+        .stderr(terminal)
+        .output()
+        .unwrap();
+    assert_ok(&out);
+    let sizing = f
+        .read("config/berth/config.toml")
+        .parse::<toml::Table>()
+        .unwrap();
+    assert!(sizing["slots"].as_integer().unwrap() >= 1);
+    assert_eq!(
+        fs::read_link(f.path(&shared)).unwrap(),
+        f.path("gemini/config/hooks.json")
+    );
+    assert!(!f.path(&separate).is_symlink());
+    assert_eq!(f.json(&separate)["berth"], berth_agy_entry(&f));
+    assert_eq!(f.json(&updated)["berth"], berth_agy_entry(&f));
+    assert_eq!(f.json(&updated)["existing"], serde_json::json!({}));
+    assert_eq!(f.read(&skipped), "{\"existing\":{}}\n");
+}
+
+#[test]
+fn sync_restores_a_stale_or_non_executable_binary_and_preserves_config() {
+    use std::io::Write;
+    let f = Fixture::new();
+    let bin = f.path("bin/berth");
+    let config = "shared = [\"pnpm test\"]\n";
+    f.write("config/berth/config.toml", config);
+    assert_ok(&f.run(&["install", "--no-codex"]));
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&bin)
+        .unwrap()
+        .write_all(b"old version")
+        .unwrap();
+    let out = f.run(&["doctor", "--no-codex"]);
+    assert!(stderr(&out).contains("different from the running binary"));
+    assert_ok(&f.run(&["sync", "--no-codex"]));
+    assert_eq!(fs::read(&bin).unwrap(), fs::read(BERTH).unwrap());
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_ok(&f.run(&["sync", "--no-codex"]));
+    assert_ne!(fs::metadata(&bin).unwrap().permissions().mode() & 0o100, 0);
+    assert_eq!(f.read("config/berth/config.toml"), config);
+}
+
+#[test]
+fn setup_reports_broken_links_before_applying_the_plan() {
+    for name in [
+        "bin/berth",
+        "claude/settings.json",
+        "config/berth/config.toml",
+        "codex/hooks.json",
+    ] {
+        let f = Fixture::new();
+        let file = f.path(name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("missing", &file).unwrap();
+        let mut args = vec!["sync", "--dry-run"];
+        if !name.starts_with("codex/") {
+            args.push("--no-codex");
+        }
+        let out = f.run(&args);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(stderr(&out).contains("broken symlink"), "{}", stderr(&out));
+        assert!(file.is_symlink());
+    }
 }

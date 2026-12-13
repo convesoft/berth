@@ -8,11 +8,13 @@
 
 mod analyze;
 mod pattern;
+mod policy;
 mod rules;
 mod shell;
 
 use crate::{config, project};
-use analyze::{Context, Decision, Patterns};
+use analyze::{Context, Decision};
+use policy::Patterns;
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{Read, Write};
@@ -72,19 +74,66 @@ fn respond(harness: Harness, input: &str) -> Option<Value> {
 
 /// The analysis with the machine's configuration; `None` when the configuration cannot be loaded.
 fn decide(command: &str, cwd: PathBuf) -> Option<Decision> {
-    let cfg = config::load().ok()?;
-    let patterns = Patterns::new(&cfg);
-    let (prefix, self_path) = prefix();
-    let project_of = |dir: &Path| project::of_dir(&cfg, dir);
+    Some(evaluate(command, cwd, &config::load().ok()?, false))
+}
+
+fn evaluate(command: &str, cwd: PathBuf, cfg: &config::Config, explain: bool) -> Decision {
+    let patterns = Patterns::new(cfg);
+    let self_path = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.into_os_string().into_string().ok());
+    let project_of = |dir: &Path| project::locate(cfg, dir);
     let cx = Context {
         patterns: &patterns,
         cwd,
         home: std::env::var_os("HOME").map(PathBuf::from),
         project_of: &project_of,
-        prefix,
+        explain,
+        prefix: Default::default(),
         self_path,
     };
-    Some(analyze::analyze(&cx, command))
+    analyze::analyze(&cx, command)
+}
+
+/// A single shell string works for pipelines and `cd`. With multiple arguments,
+/// preserve the word boundaries the caller's shell has already established.
+pub fn explain(args: &[String]) -> ExitCode {
+    let args = match args {
+        [first, rest @ ..] if first == "--" => rest,
+        _ => args,
+    };
+    let command = match args {
+        [] => {
+            eprintln!("berth: usage: berth explain [--] <command> [args...]");
+            return ExitCode::from(2);
+        }
+        [line] => line.clone(),
+        _ => args
+            .iter()
+            .map(|a| shell_quote(a))
+            .collect::<Vec<_>>()
+            .join(" "),
+    };
+    let cfg = match config::load() {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            eprintln!("berth: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let cwd = match std::env::current_dir() {
+        Ok(dir) => dir,
+        Err(e) => {
+            eprintln!("berth: cannot find working directory: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match evaluate(&command, cwd, &cfg, true) {
+        Decision::Pass => {}
+        Decision::Rewrite { command, .. } => println!("Rewrite: {command}"),
+        Decision::Refuse { reason } => println!("Decision: refuse\nReason: {reason}"),
+    }
+    ExitCode::SUCCESS
 }
 
 /// Antigravity's events. Its `PreToolUse` denies the call when the answer is JSON without a
@@ -178,7 +227,7 @@ fn render_antigravity(decision: &Decision) -> Option<Value> {
 }
 
 // The explanation, sentence by sentence, so that the Antigravity texts share its wording.
-const QUEUED: &str = "Heavy commands (builds, tests, linters, type checkers) are queued \
+const QUEUED: &str = "Commands marked heavy by explicit rules are queued \
 machine-wide by `berth`, because several coding agents share this machine.";
 const TIMEOUT: &str = "Waiting in the queue counts against the command's timeout, so heavy \
 commands need a generous timeout.";
@@ -204,7 +253,7 @@ fn explanation() -> String {
 /// rewritten command, so the text names the notice it does see instead.
 fn session_note() -> String {
     [
-        "A hook puts `berth` in front of the heavy commands you run with `run_command`, and \
+        "A hook puts `berth` in front of configured heavy commands you run with `run_command`, and \
          `berth --exclusive` in front of measurements.",
         QUEUED,
         "You do not see the rewritten command: when the tool result of a heavy command starts \
@@ -314,29 +363,24 @@ fn first_in_session(session: Option<&str>) -> bool {
 }
 
 /// `berth` when the `berth` found on `PATH` is this executable, else this executable's path, so
-/// that the rewritten command runs even where `berth` is not installed. Also returns the path,
-/// which counts as an existing prefix.
-fn prefix() -> (String, Option<String>) {
-    let exe = std::env::current_exe().ok();
-    let exe_text = exe.as_deref().and_then(Path::to_str).map(str::to_string);
+/// that the rewritten command runs even where `berth` is not installed.
+fn prefix(exe: Option<&str>) -> String {
+    let Some(exe) = exe else {
+        return "berth".into();
+    };
     let on_path = std::env::var_os("PATH").and_then(|paths| {
         std::env::split_paths(&paths)
             .filter(|dir| dir.is_absolute())
             .map(|dir| dir.join("berth"))
             .find(|candidate| is_executable(candidate))
     });
-    let same = match (on_path, &exe) {
-        (Some(found), Some(exe)) => match (fs::canonicalize(found), fs::canonicalize(exe)) {
-            (Ok(a), Ok(b)) => a == b,
-            _ => false,
-        },
-        _ => false,
-    };
-    let emitted = match &exe_text {
-        Some(path) if !same => shell_quote(path),
-        _ => "berth".to_string(),
-    };
-    (emitted, exe_text)
+    if let Some(found) = on_path
+        && matches!((fs::canonicalize(found), fs::canonicalize(exe)), (Ok(a), Ok(b)) if a == b)
+    {
+        "berth".into()
+    } else {
+        shell_quote(exe)
+    }
 }
 
 fn is_executable(path: &Path) -> bool {

@@ -1,20 +1,27 @@
 # berth
 
-A command prefix that queues heavy commands machine-wide.
+Berth queues builds and tests across coding agents and Git worktrees on one Linux machine.
+A shared command takes one slot. An exclusive command waits for the others to finish and runs
+alone. You can use the prefix yourself or [install hooks](#installing) for Claude Code, Codex
+and Antigravity, including T3 Code profiles.
 
 ```sh
-berth cargo test -p x          # waits for a slot, then runs the command unchanged
+berth cargo test -p x
 berth pnpm nx test app
-berth --exclusive cargo test --test performance --release   # a measurement: runs alone
+berth --exclusive cargo test --test performance --release
 ```
 
-Several coding agents work on this machine at once, each in its own git worktree. Most of the
-time they do not build or test, but sometimes many do at once. `berth` bounds the machine total
-and leaves every heavy command free to use many cores while it runs. Agents do not type the
-prefix: a hook in the user-level configuration of Claude Code, of Codex and of Antigravity adds it.
+Hooks act only on commands you configure. Commit a [`.berth.toml`](#choosing-a-rule) in the root
+of each Git checkout so everyone can use the same rules. Keep [resource limits](#sizing) local
+to each machine.
 
-This file specifies the interface. Parts marked *(planned)* are not implemented yet; remove the
-mark when the part works, and keep this file true to what the code does.
+```toml
+shared = ["cargo {build,check,test}", "nx test"]
+exclusive = ["cargo bench"]
+```
+
+Run `berth explain pnpm nx test app` in the checkout to see the matching rule and the command
+your agent would run. This file specifies the interface.
 
 ## Running a command
 
@@ -28,8 +35,8 @@ mark when the part works, and keep this file true to what the code does.
   configuration) it replaces itself with the command. Everything `berth` itself prints goes to
   stderr and starts with `berth:`.
 - `berth` works in front of any command, not only Cargo and Node ones.
-- To run a program whose name is a `berth` subcommand (`hook`, `status`, `install`, `uninstall`),
-  write `berth -- status`.
+- To run a program whose name is a `berth` subcommand (`hook`, `status`, `install`, `uninstall`,
+  `sync`, `doctor`, `explain`), use `--` before the command, as in `berth -- sync`.
 
 ### Slots
 
@@ -212,7 +219,8 @@ event ("What the agent learns").
 ```
 
 For each simple command of the shell command line (`cd x && cargo test | tail` holds three), the
-hook decides whether it starts something heavy ("What is heavy" below). Then:
+hook checks the command against the rules for its working directory. With no matches it leaves
+the command alone. The examples below assume `shared = ["cargo {build,test}", "pnpm test"]`.
 
 - **Rewrite.** The prefix goes in front of each heavy simple command, after its variable
   assignments and in front of its wrappers; every other byte stays as it was, and the command is
@@ -237,8 +245,8 @@ hook decides whether it starts something heavy ("What is heavy" below). Then:
   continuations, newline-separated scripts, redirections, here-documents, `[[ ]]`, `(( ))` and
   the leading `cd` commands of a list.
 
-  A heavy program named like a `berth` subcommand (`hook`, `status`, `install`, `uninstall`)
-  gets `berth -- <program>`, with any flags in front of the `--` (`status` becomes
+  A heavy program named like a `berth` subcommand (`hook`, `status`, `install`, `uninstall`,
+  `sync`, `doctor`, `explain`) gets `berth -- <program>`, with any flags in front of the `--` (`status` becomes
   `berth -- status`), since `berth status` would run the subcommand.
 - **Refuse.** Where inserting the prefix is not safe, the hook denies the call, and the reason
   tells the agent to run the command again with `berth` in front of the heavy program, with the
@@ -246,7 +254,8 @@ hook decides whether it starts something heavy ("What is heavy" below). Then:
   loop, `if`, `case` or function body, in `$(…)`, backquotes or `<(…)`, in a here-document that a
   shell runs (`bash <<EOF`, `cat <<EOF | sh`), behind `xargs`, `find -exec`, `parallel` or
   `eval`, or when the parser cannot read the line (unbalanced quoting, `coproc`) and its words
-  show a heavy program. A line that cannot be read and shows no heavy program passes.
+  show a heavy program. This fallback checks each command separately, ignoring unparseable
+  inputs over 64 KiB and segments over 256 words. A line with no detected heavy program passes.
 - **Pass.** Anything else is left alone, without output: cheap commands, other tools than the
   shell tool, a heavy command that already has `berth` in front of it or of a wrapper
   (`timeout 600 berth cargo test`, `berth bash -c '…'`, `berth -- status`, also inside a loop)
@@ -265,9 +274,7 @@ build` becomes `berth --no-cache cargo build`, and `berth --no-cache cargo test 
 BERTH_NO_CACHE=1 berth cargo build` passes. In `env BERTH_NO_CACHE=1 cargo build` the prefix goes
 in front of `env` and would not see the variable, so it gets `--no-cache`. The project is the
 project of the event's working directory, or of the directory that `cd` commands earlier in the
-same list lead to (`cd ../mara && cargo test --release`), and its patterns are those of its
-`[project.<name>]` table, else of `[project.default]`. `examples/config.toml` holds the measurement
-rules of this machine's projects.
+same list lead to (`cd ../mara && cargo test --release`).
 
 **The prefix** is `berth` when the `berth` found on `PATH` is the running executable, else the
 absolute path of the running executable, so that the rewritten command works where `berth` is not
@@ -309,47 +316,58 @@ reason is all the model reads of it, so it carries the reason with the command t
 after it, the short form: the queue, exit status 75, `BERTH_BYPASS=1`. With a configuration that
 cannot be loaded, `SessionStart` gets no answer either.
 
-**Never in the way.** The hook starts no process and answers in well under a millisecond of its
-own work. On any internal error (bad JSON, another tool or event, a command that is not a string,
-an unreadable or invalid configuration, unknown arguments) it exits 0 without output, which lets
+**Never in the way.** The hook starts no process. On an internal error (bad JSON, another tool
+or event, a command that is not a string, an unreadable or invalid machine configuration,
+unknown arguments) it exits 0 without output, which lets
 the tool call continue unchanged; it exits 0 even on a usage error, because exit status 2 from a
 hook blocks the call in Claude Code.
 
-### What is heavy
+### Choosing a rule
 
-Configuration comes first, then the built-in list:
+The hook has no built-in command classifications. An empty configuration lets every command
+pass. You can always type `berth <command>` yourself.
 
-1. A command that only asks for help or the version (`--help`, `-h`, `--version`, `-V` before
-   any `--`) is not heavy, nor one that matches a `light` pattern.
-2. One that matches an `exclusive` or `no_cache` pattern of its project is heavy, and gets the
-   flag: it is a measurement, a cold-build measurement, or both.
-3. One that matches a `heavy` pattern, top-level or of its project, is heavy.
-4. The built-in list, matched at the program and at each program a wrapper starts:
-   - Cargo (and `cross`): `build`, `check`, `test`, `run`, `bench`, `doc` (and the aliases `b`,
-     `c`, `t`, `r`, `d`), `clippy`, `fix`, `rustc`, `rustdoc`, `install`, `package`, `publish`,
-     `nextest`, `llvm-cov`, `tarpaulin`, `miri`, `mutants`, `fuzz`, `hack`, `udeps`, `affected`,
-     `xtask`, `zigbuild`, `careful`, `semver-checks`. Not `fmt`, `metadata`, `tree`, `add`,
-     `update`, `clean` or any other subcommand.
-   - pnpm and yarn: `test` and every script or binary they run (`pnpm build`, `pnpm run lint`,
-     `pnpm --filter app test`, `pnpm nx …`, `yarn workspace app test`); npm: `test`, `run`,
-     `install-test`, `install-ci-test`; bun: `test`, `build` and scripts. Not their own commands
-     (`install`, `add`, `ci`, `exec` without a heavy program, …), and not scripts that start a
-     server or watcher (`dev`, `start`, `serve`, `preview`, `watch`, `storybook`, also `dev:…`).
-   - Nx: every command and target (`nx test app`, `nx run app:build`, `nx run-many`,
-     `nx affected`) except `show`, `graph`, `reset`, `daemon`, `report`, `list`, `generate`/`g`,
-     `migrate`, `format…`, `sync`, `watch`, `release` and the like, and servers (`serve`, `dev`,
-     `nx run app:serve`). Turborepo likewise.
-   - `tsc`, `vue-tsc`, `tsgo`, `jest`, `vitest`, `mocha`, `ava`, `eslint`, `tsup`, `rollup`,
-     `webpack` (none of them in watch mode), `vite build`, `next build|lint`,
-     `ng build|test|lint|e2e`, `playwright test`, `cypress run`, `lerna run|exec`,
-     `wasm-pack build|test`, `maturin build|develop`.
-   - `make`/`gmake` (not `-n`, `-q`, `-p` or `help`), `ninja`, `cmake --build`, `ctest`.
-   - Fast tools are not heavy even when a package manager runs them: `prettier`, `oxfmt`,
-     `biome`, `oxlint`, `dprint`.
+Put the rules you want to share in `.berth.toml` at the Git checkout root. For example, a
+project can queue Cargo tests, reserve the machine for performance tests and leave help alone.
+
+```toml
+shared = ["cargo test", "pnpm checks:fast"]
+exclusive = ["cargo test --test performance", "pnpm checks"]
+skip = ["* {--help,-h,--version,-V}"]
+no_cache = ["scripts/cold-build.sh"]
+```
+
+- `shared` takes one slot. `exclusive` waits to run alone. `skip` leaves the command untouched.
+  `no_cache` adds `--no-cache` to either mode and takes a shared slot when it matches alone.
+- Machine rules take priority. Berth checks the machine's top-level rules together with those
+  of `[project.<name>]`, using `[project.default]` when there is no named table. It consults the
+  checkout rules only if the machine has no matching rule for that command.
+- Within either set, `skip` wins over everything, then `exclusive` over `shared`. To exempt help
+  requests from a broad rule, add a `skip` pattern in the same file.
+- A linked worktree uses its own `.berth.toml` and the main repository's machine settings.
+  Outside a Git checkout only machine rules apply. Berth ignores a missing or invalid checkout
+  file. It accepts regular files up to 64 KiB with only the four pattern lists above. Symlinks,
+  resource limits and environment settings are rejected.
+
+See [Mara](examples/mara.toml), [nx-rust](examples/nx-rust.toml) and [Zban](examples/zban.toml)
+for examples to copy into individual repositories.
+
+### Explaining a command
+
+`berth explain [--] <command> [args...]` uses the hook's parser and rules in the current directory.
+It prints the project, matching patterns and sources, and the proposed rewrite or reason for
+passing or refusing. An explicit `skip` rule, an already wrapped command and an unmatched
+command are reported separately. It runs no command and takes no slot. Pass a single quoted shell line to
+inspect a pipeline or a change of directory. With multiple arguments it preserves word boundaries.
+
+```sh
+berth explain pnpm run checks
+berth explain 'cd ../nx-rust && pnpm nx test benched | tail'
+```
 
 ### Command patterns
 
-`heavy`, `light`, `exclusive` and `no_cache` hold command patterns. A pattern is a list of words
+`shared`, `skip`, `exclusive` and `no_cache` hold command patterns. A pattern is a list of words
 separated by spaces:
 
 - The first word matches the program: its file name (`cargo` matches `~/.cargo/bin/cargo`), or,
@@ -404,16 +422,29 @@ outside the sandbox, where everything works.
 
 ## Installing
 
-`berth install` puts berth into the user-level configuration of this machine, and
-`berth uninstall` takes it out again. Both print their plan first, every file they create,
-change or remove with a unified diff for text files, and then apply it; with `--dry-run` they
-stop after the plan. Every step can run again: a second `berth install` changes nothing.
+The npm packages target Linux x64 and ARM64 with glibc 2.35+ and Node.js 24+. Use a systemd
+user session for cgroup support. Put `~/.local/bin` on your `PATH`. Hooks call the native
+executable at `~/.local/bin/berth` directly, so they keep working if npm clears its cache.
+
+Version `0.0.0` only reserves the package names. Until the first candidate is published, build
+with `cargo build --release --locked` and run `./target/release/berth install`. Once the
+candidate is on `next`, use the following commands on each machine.
 
 ```sh
-berth install --dry-run --config examples/config.toml    # what would change
-berth install --config examples/config.toml
+npx -y @convesoft/berth@next install --dry-run
+npx -y @convesoft/berth@next install
+berth doctor
+berth sync --dry-run
+npx -y @convesoft/berth@next sync   # refresh the stable copy from the next channel
 berth uninstall --dry-run
 ```
+
+`install` and `sync` use the same procedure. Both copy the running executable and reconcile
+the agent registrations. Run `berth sync` after adding an agent or a T3 Code provider. This
+uses your current binary. To upgrade, run `sync` from the new version as shown above.
+`install`, `sync` and `uninstall` print their plan first, with a unified diff for text files.
+`--dry-run` stops after the plan. Repeating a completed setup with the same binary changes
+nothing.
 
 | Option | Default |
 | --- | --- |
@@ -423,17 +454,19 @@ berth uninstall --dry-run
 | `--codex-home DIR` | `$CODEX_HOME`, else `~/.codex` (where Codex reads its hooks) |
 | `--gemini-dir DIR` | `$GEMINI_HOME`, else `~/.gemini` (where `agy` started by hand reads its hooks) |
 | `--t3-dir DIR` | `$T3CODE_HOME`, else `~/.t3` (T3 Code's home, which holds its Antigravity profiles) |
-| `--config FILE` | `install` only: the configuration to create when there is none |
+| `--config FILE` | `install` and `sync` can copy this file when no machine config exists |
+| `--agy-profiles=symlink\|separate\|skip` | `install` and `sync` ask about each T3 profile that needs changes |
 | `--no-claude`, `--no-codex`, `--no-antigravity` | skip a harness |
 
-`berth install`, in this order:
+Setup proceeds in the following order.
 
 1. **Binary.** Copies the running executable to `<bin dir>/berth` through a temporary file in
    the same directory and a rename, so that a `berth` that is running a command is not disturbed.
    An existing `<bin dir>/berth` that is not a berth is left alone, and then no hook is installed.
-2. **Configuration.** Creates `<config dir>/berth/config.toml` from `--config FILE` when there
-   is no configuration file and `FILE` is a valid configuration. An existing file is never
-   overwritten; an invalid one is reported. Without either, the defaults apply.
+2. **Configuration.** Keeps an existing `<config dir>/berth/config.toml` and reports errors
+   in it. If the file is absent, setup copies a valid `--config FILE` if supplied. Otherwise
+   it shows suggested hardware settings in a dry run and asks before saving them in a terminal.
+   Unattended setup without `--config` leaves the file absent and Berth uses its defaults.
 3. **Claude Code.** Adds to `settings.json` in the Claude directory the `PreToolUse` group
    `{"matcher": "Bash", "hooks": [{"type": "command", "command": "<bin dir>/berth hook claude",
    "timeout": 10}]}`, or, where a handler that runs `berth hook claude` (from any path) is already
@@ -451,28 +484,49 @@ berth uninstall --dry-run
    must equal the old file plus that entry, or nothing is written. A last `hooks/list` confirms
    that Codex reports the hook `trusted`. Without `codex`, or when its app server does not answer,
    the Codex step is skipped; no hash is guessed.
-5. **Antigravity.** Adds the named hook `berth` shown under "Hook" (both events, the installed
-   path, timeout 10) to every `hooks.json` that `agy` reads, or, where a `berth` hook that runs
-   `berth hook antigravity` (from any path) is already there, points its handlers at the installed
-   path and adds the event it lacks; its other fields, such as `"enabled": false`, stay. The files
-   are `<gemini dir>/config/hooks.json` and `<profile>/config/hooks.json` for every directory
-   `<t3 dir>/userdata/providers/antigravity/<profile>/` that has a `config` directory, found when
-   the command runs: T3 Code names such a profile by a hash of its Antigravity provider instance
-   and points `agy` at it. A file reached twice (a gemini directory that is a profile, or a link to one) is
-   handled once. Without the gemini directory that target is skipped, and its `config` directory
-   is created only when the gemini directory exists; no profile is no error. A top-level `berth`
-   key that does not run `berth hook antigravity` is someone else's: that file is left alone and
-   reported, and the step is incomplete. Only the `berth` key changes: the other named hooks and
-   their order stay, and the file keeps its indentation.
-6. **Checks.** `<bin dir>/berth --version` runs; `<bin dir>` is on `PATH` (only a warning: the
-   hooks name berth by its path, but `berth status` typed in a shell needs it); each installed
-   hook rewrites a `PreToolUse` event for `cargo build`, with the installed configuration; the
-   Antigravity hook answers it with `decision` `ask` and a rewritten `CommandLine`, and answers a
-   `SessionStart` event with the injected explanation.
+5. **Antigravity.** Updates the main `<gemini dir>/config/hooks.json` when the Gemini directory
+   exists, then checks each `<t3 dir>/userdata/providers/antigravity/<profile>/config/` directory.
+   The named hook `berth` gets both events shown under "Hook", the installed path and timeout 10.
+   Existing settings such as `"enabled": false`, unrelated hooks, key order and indentation stay.
+   A conflicting `berth` key is reported and left untouched. A file reached twice through links
+   is handled once. No Gemini directory and no profiles is fine.
+6. **Checks.** Runs `<bin dir>/berth --version` and warns if the shell would use a different
+   executable or cannot find it. Checks each installed adapter with a simulated `cargo build`
+   event and a temporary `shared = ["cargo build"]` rule. This tests rewriting without requiring
+   any machine or project rules. Antigravity must also answer `SessionStart` with its explanation.
+
+### Choosing how T3 Code shares Antigravity hooks
+
+For a missing profile file, press Enter to link `hooks.json` to the main file. This shares
+**all** hooks and future edits in both directions. Berth creates the main directory if needed.
+Choose `create` for an independent file or `skip` to leave the profile alone. If a separate file
+already exists, Berth asks before adding or updating its entry. If a symlink is broken, Berth
+offers to repair it. Both prompts default to skipping. Profiles already set up need no answer.
+
+For unattended setup use one of these options.
+
+- `--agy-profiles=symlink` links missing files and repairs broken links. It leaves independent
+  files and valid links in place and reports any that still need an update.
+- `--agy-profiles=separate` creates missing files and updates existing ones, following valid
+  links to their targets. A broken link requires a separate repair decision.
+- `--agy-profiles=skip` skips the T3 profile step. Profiles already linked to the main file
+  still see its updates. Use `--no-antigravity` to skip both the main file and the profiles.
+
+Without a terminal or a policy, unresolved profiles are left alone. A dry run lists pending
+decisions. An actual run reports incomplete setup and still applies the other planned changes.
+
+### Checking and removing an installation
+
+`berth doctor` checks the active configuration (`BERTH_CONFIG` unless `--config-dir` overrides
+it), the current checkout's `.berth.toml`, hardware settings, executable, `PATH`, runtime
+directory, user systemd manager, hook registrations and Codex trust. To compare the stable
+binary with a release, run `doctor` from that release. It does not change the installation.
+The Codex trust check uses a temporary Codex home. Use the same `--no-*` options as at setup
+for agents you do not use.
 
 Before it changes an existing file, a run writes a backup beside it,
 `<name>.berth-backup-<UTC time>` (`settings.json.berth-backup-20261115T113000Z`), and names it.
-The binary gets no backup. A file that is a symbolic link is changed where it points. Every file
+The binary gets no backup. An existing valid symbolic link is changed where it points. Every file
 is written through a temporary file and a rename, and a file that changed between the plan and
 the write is left alone.
 
@@ -482,8 +536,8 @@ stay), in each Antigravity `hooks.json` the handlers that run `berth hook antigr
 named hook `berth` (with the hook itself when nothing but `enabled` is left in it; other named hooks
 stay), the trust tables of the removed positions in Codex's `config.toml`, also a stale entry whose
 hash `install` replaced, and the binary if it is a berth. Codex keys trust by position, so the trust
-tables of the hooks behind a removed one move to their new positions. The configuration file, the
-caches and the backups stay. It needs no `codex` and works on any part of an installation. A JSON
+tables of the hooks behind a removed one move to their new positions. The machine configuration,
+caches, backups and profile symlinks stay. It needs no `codex` and works on any part of an installation. A JSON
 file in the form the harness writes (two spaces, final newline) comes back byte for byte after
 `install` and `uninstall`; one in another form comes back with the same content, in the indentation
 it had. A file that `install` created stays, as the empty object it then holds: `{"hooks": {}}` for
@@ -491,8 +545,8 @@ Claude Code and Codex, `{}` for Antigravity, which `agy` accepts. Codex's `confi
 byte for byte when `install` appended the trust table; where it replaced a stale entry, that entry
 is gone afterwards.
 
-Exit status: 0 when every step was done; 1 when one was skipped or failed and the installation
-or removal is incomplete (the messages on stderr say why); 2 for a usage error.
+A successful operation exits 0. Incomplete setup or removal and problems found by `doctor`
+exit 1 with diagnostics on stderr. Usage errors exit 2.
 
 A running Claude Code session uses a new hook from its next tool call on. A running Codex app
 server uses it in threads started or resumed afterwards, but not in the threads it already has
@@ -504,13 +558,15 @@ do not, since their `SessionStart` has passed.
 
 T3 Code creates a new Antigravity profile directory when its Antigravity provider configuration
 changes, and `agy` then reads that profile's `hooks.json`: the new profile has no hook until
-`berth install` runs again.
+`berth sync` runs again.
 
 ## Configuration
 
 One file per machine: `$BERTH_CONFIG`, else `$XDG_CONFIG_HOME/berth/config.toml`, else
 `~/.config/berth/config.toml`. Every key is optional and the defaults work without the file.
-`src/config.rs` is the reference for keys and defaults.
+`src/config.rs` is the reference for keys and defaults. Resource settings stay on the machine.
+See [Choosing a rule](#choosing-a-rule) for the separate checkout file. Machine configurations
+also accept `heavy` as an alias for `shared` and `light` as an alias for `skip`.
 
 ```toml
 slots = 4                   # heavy commands at once, machine-wide
@@ -521,8 +577,10 @@ nest_under = ["app-t3code-agents.slice"]   # inside one of these, the parent sli
                             # there (app-t3code-agents-berth.slice); [] = always top-level
 memory_high = ""            # ceilings of the parent slice, systemd syntax such as "10G"
 memory_max = ""
-heavy = []                  # further command patterns the hook treats as heavy ("Command patterns")
-light = []                  # command patterns that are never heavy; they win over all others
+shared = []                 # queue in a shared slot
+exclusive = []              # wait to run alone
+skip = []                   # pass unchanged
+no_cache = []               # add --no-cache
 
 [env]                       # environment added to every command berth runs
 CARGO_BUILD_JOBS = "8"
@@ -539,7 +597,7 @@ cpu_weight = 100
 paths = ["/home/me/src/mara"]            # main repositories, when the directory name is not enough
 memory_high = "6G"
 exclusive = ["cargo test --release"]     # measurements of this project: they run alone
-heavy = ["scripts/verify.sh"]            # further heavy patterns of this project
+shared = ["scripts/verify.sh"]           # queue this project’s script in a shared slot
 no_cache = ["scripts/cold-build.sh"]     # cold-build measurements: the hook adds --no-cache
 ```
 
@@ -555,11 +613,28 @@ no_cache = ["scripts/cold-build.sh"]     # cold-build measurements: the hook add
 
 ## Exit status
 
-The command's own status; 75 when a measurement does not run (it gave up waiting, or the queue or
-the configuration cannot be used); 127 when the command cannot be started; 2 for a usage error of
-`berth` itself. `berth install` and `berth uninstall` exit 1 when they could not do every step.
+Berth returns the command's own status, 75 when a measurement cannot run safely, or 127 when
+the command cannot be started. Usage errors return 2 except for hooks, which always return 0.
+Incomplete installation, sync or removal returns 1. So do problems found by `doctor` and errors
+loading machine settings for `explain`. A successful explanation returns 0 for any decision.
 
 ## Sizing
+
+When no machine configuration exists, `berth install --dry-run` shows suggested limits.
+Interactive setup asks before saving them. The hook never resizes the queue. Review the
+suggestion in the session where you plan to use Berth, since enclosing cgroups can limit it.
+
+- The hard memory budget is at most 75% of physical RAM, capped by ancestor `memory.max`.
+  The soft budget is the lowest of 60% of RAM, 80% of the hard budget and ancestor `memory.high`.
+- Allow one slot per four available CPU threads and 2 GiB of soft budget, with one to four
+  slots total. With no memory information, suggest one slot and omit memory limits.
+- Divide available CPU threads across slots, allowing one to eight Cargo jobs per slot.
+  The default project gets 80% of the soft budget, or the whole budget with a single slot.
+
+These estimates give you a starting point. `berth doctor` warns when configured limits exceed
+the resources visible to the current process.
+
+### Measurements behind the defaults
 
 Measured on 2026-11-15 on the machine `berth` was built for (32 threads, 14 GiB RAM), with the
 other agents paused, in disposable clones. `mara` is its rewrite branch (57 packages); the
@@ -601,3 +676,9 @@ about 10% more memory and CPU time), so 8 stays: four slots of eight jobs are th
 
 `cargo build`, `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt`. See
 `AGENTS.md` for the rules that keep tests away from the live machine state.
+
+See [Releasing Berth](RELEASE.md) for the npm packages, smoke tests and release workflow.
+
+## License
+
+Available under either the [MIT license](LICENSE-MIT) or [Apache License 2.0](LICENSE-APACHE).

@@ -1,8 +1,7 @@
-//! `berth install` and `berth uninstall`: put berth into the user-level configuration of this
-//! machine (the binary, the configuration file, the Claude Code, Codex and Antigravity hooks) and
-//! take it out again. Each run prints its plan first, with a diff for every file it changes;
-//! `--dry-run` stops there. README.md, "Installing", describes the steps.
+//! Installation, sync, diagnosis and removal of the local binary and agent registrations.
+//! Each operation that writes files prints its plan first. See README.md, "Installing".
 
+mod antigravity;
 mod codex;
 mod diff;
 mod edit;
@@ -11,16 +10,17 @@ use crate::config;
 use codex::{AppServer, Hook};
 use serde_json::{Value, json};
 use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, IsTerminal, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
 const USAGE: &str = "\
-usage: berth install [--dry-run] [--bin-dir DIR] [--config-dir DIR] [--config FILE]
+usage: berth install|sync [--dry-run] [--bin-dir DIR] [--config-dir DIR] [--config FILE]
                      [--claude-dir DIR] [--codex-home DIR] [--gemini-dir DIR] [--t3-dir DIR]
                      [--no-claude] [--no-codex] [--no-antigravity]
-       berth uninstall [--dry-run] [--bin-dir DIR] [--config-dir DIR]
+                     [--agy-profiles=symlink|separate|skip]
+       berth doctor|uninstall [--dry-run] [--bin-dir DIR] [--config-dir DIR]
                        [--claude-dir DIR] [--codex-home DIR] [--gemini-dir DIR] [--t3-dir DIR]
                        [--no-claude] [--no-codex] [--no-antigravity]";
 
@@ -37,6 +37,9 @@ macro_rules! err {
     }};
 }
 
+mod diagnose;
+pub use diagnose::doctor;
+
 /// Exit status when a step could not be done, so the installation or removal is incomplete.
 const INCOMPLETE: u8 = 1;
 const USAGE_ERROR: u8 = 2;
@@ -45,7 +48,16 @@ const USAGE_ERROR: u8 = 2;
 /// `uninstall` removes only a berth, never another program that happens to be called `berth`.
 const SIGNATURE: &[u8] = b"berth-executable-signature-1";
 
+#[derive(Clone, Copy, PartialEq)]
+enum Profiles {
+    Ask,
+    Symlink,
+    Separate,
+    Skip,
+}
+
 struct Options {
+    profiles: Profiles,
     dry_run: bool,
     bin_dir: PathBuf,
     config_file: PathBuf,
@@ -67,6 +79,14 @@ enum Parsed {
 }
 
 pub fn install(args: &[String]) -> ExitCode {
+    setup("install", args)
+}
+
+pub fn sync(args: &[String]) -> ExitCode {
+    setup("sync", args)
+}
+
+fn setup(action: &str, args: &[String]) -> ExitCode {
     let o = match options(args, true) {
         Ok(o) => o,
         Err(code) => return code,
@@ -80,9 +100,9 @@ pub fn install(args: &[String]) -> ExitCode {
     };
     let mut run = Run::default();
     if o.dry_run {
-        out!("berth install --dry-run: the plan; nothing is changed");
+        out!("berth {action} --dry-run: the plan; nothing is changed");
     } else {
-        out!("berth install: the plan");
+        out!("berth {action}: the plan");
     }
     let bin = o.bin_dir.join("berth");
     let binary = plan_binary(&bin, &mut run);
@@ -113,13 +133,13 @@ pub fn install(args: &[String]) -> ExitCode {
         (true, false) => None,
         (true, true) => plan_codex(&o, &bin, &scratch, &mut run),
     };
-    let antigravity = match (o.antigravity, hooks_allowed) {
-        (false, _) => {
+    let antigravity = if o.antigravity && hooks_allowed {
+        antigravity::plan(&o, &bin, &mut run)
+    } else {
+        if !o.antigravity {
             skip::<()>("antigravity", "--no-antigravity");
-            Vec::new()
         }
-        (true, false) => Vec::new(),
-        (true, true) => plan_antigravity(&o, &bin, &mut run),
+        antigravity::Plan::default()
     };
     if o.dry_run {
         return run.finish(
@@ -148,11 +168,7 @@ pub fn install(args: &[String]) -> ExitCode {
     if codex.is_some_and(|c| apply_codex(c, &o, &scratch, &mut run)) {
         harnesses.push("codex");
     }
-    let mut antigravity_written = false;
-    for change in &antigravity {
-        antigravity_written |= change.apply(&mut run);
-    }
-    if antigravity_written {
+    if antigravity.apply(&mut run) {
         harnesses.push("antigravity");
     }
     out!("checks:");
@@ -274,6 +290,7 @@ fn parse(args: &[String], install: bool) -> Result<Parsed, String> {
     let (mut bin, mut config_dir, mut config, mut claude_dir, mut codex_home) =
         (None, None, None, None, None);
     let (mut gemini_dir, mut t3_dir) = (None, None);
+    let mut profiles = Profiles::Ask;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let (name, inline) = match arg.split_once('=') {
@@ -292,6 +309,15 @@ fn parse(args: &[String], install: bool) -> Result<Parsed, String> {
                     "--no-codex" => codex = false,
                     _ => antigravity = false,
                 }
+                continue;
+            }
+            "--agy-profiles" if install => {
+                profiles = match inline.or_else(|| it.next().map(String::as_str)) {
+                    Some("symlink") => Profiles::Symlink,
+                    Some("separate") => Profiles::Separate,
+                    Some("skip") => Profiles::Skip,
+                    _ => return Err("--agy-profiles needs symlink, separate or skip".into()),
+                };
                 continue;
             }
             "--bin-dir" => &mut bin,
@@ -332,6 +358,7 @@ fn parse(args: &[String], install: bool) -> Result<Parsed, String> {
     let t3_dir = t3_dir.map_or_else(|| default("T3CODE_HOME", ".t3", "--t3-dir"), Ok)?;
     let abs = |p: PathBuf| std::path::absolute(&p).map_err(|e| format!("{}: {e}", p.display()));
     Ok(Parsed::Run(Options {
+        profiles,
         dry_run,
         bin_dir: abs(bin_dir)?,
         config_file: abs(config_dir)?.join("berth").join("config.toml"),
@@ -394,6 +421,7 @@ struct FileChange {
     old: Option<Vec<u8>>,
     new: Option<Vec<u8>>,
     mode: u32,
+    repair_mode: bool,
     /// A text file: the plan shows a diff, and a backup is written before it changes.
     text: bool,
     note: String,
@@ -414,13 +442,14 @@ impl FileChange {
             old,
             new,
             mode,
+            repair_mode: false,
             text: true,
             note: String::new(),
         }
     }
 
     fn changes(&self) -> bool {
-        self.old != self.new
+        self.repair_mode || self.old != self.new
     }
 
     fn verb(&self) -> &'static str {
@@ -494,7 +523,7 @@ impl FileChange {
     }
 
     fn write(&self) -> Result<Option<PathBuf>, String> {
-        if read(&self.path)? != self.old {
+        if (self.old.is_none() && self.path.is_symlink()) || read(&self.path)? != self.old {
             return Err("changed since the plan was made; run berth again".into());
         }
         let backup = match &self.old {
@@ -512,6 +541,9 @@ impl FileChange {
 fn read(path: &Path) -> Result<Option<Vec<u8>>, String> {
     match fs::read(path) {
         Ok(data) => Ok(Some(data)),
+        Err(e) if e.kind() == ErrorKind::NotFound && path.is_symlink() => {
+            Err("broken symlink".into())
+        }
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.to_string()),
     }
@@ -655,9 +687,12 @@ fn plan_binary(bin: &Path, run: &mut Run) -> Option<FileChange> {
     }
     let identical = old.as_ref() == Some(&data);
     let mut change = FileChange::new("binary", bin.into(), old, Some(data), 0o755);
+    change.repair_mode = change.mode & 0o111 == 0;
     change.mode = 0o755;
     change.text = false;
-    change.note = if identical {
+    change.note = if identical && change.repair_mode {
+        "restore execute permission".into()
+    } else if identical {
         format!("identical to {}", exe.display())
     } else {
         format!("copy of {}", exe.display())
@@ -693,6 +728,32 @@ fn plan_binary_removal(bin: &Path, run: &mut Run) -> Option<FileChange> {
     }
 }
 
+fn prompt(question: &str, choices: &[&str]) -> Option<usize> {
+    let mut stderr = std::io::stderr();
+    let stdin = std::io::stdin();
+    if !stdin.is_terminal() || !stderr.is_terminal() {
+        return None;
+    }
+    loop {
+        write!(stderr, "berth: {question} [{}] ", choices.join("/")).ok()?;
+        stderr.flush().ok()?;
+        let mut answer = String::new();
+        if stdin.read_line(&mut answer).ok()? == 0 {
+            return None;
+        }
+        let answer = answer.trim().to_ascii_lowercase();
+        if answer.is_empty() {
+            return Some(0);
+        }
+        if let Some(i) = choices.iter().position(|choice| {
+            choice.eq_ignore_ascii_case(&answer)
+                || (answer.len() == 1 && choice.to_ascii_lowercase().starts_with(&answer))
+        }) {
+            return Some(i);
+        }
+    }
+}
+
 fn plan_config(o: &Options, run: &mut Run) -> Option<FileChange> {
     let path = real_path(&o.config_file);
     let invalid = |text: &str| {
@@ -712,23 +773,34 @@ fn plan_config(o: &Options, run: &mut Run) -> Option<FileChange> {
             }
             say("config", "keep", format!("{} ({note})", path.display()));
             if let Some(e) = invalid(&text) {
-                err!(
-                    "berth: warning: {} is not a valid berth configuration ({e}); until it is \
-                     fixed, the hook passes every command unchanged",
-                    path.display()
+                run.problem(
+                    "config",
+                    format!(
+                        "{} is not a valid berth configuration ({e}). The hook passes commands unchanged until it is fixed",
+                        path.display()
+                    ),
                 );
             }
             None
         }
         Ok(None) => {
             let Some(src) = &o.config else {
+                if o.dry_run || std::io::stdin().is_terminal() {
+                    let text = crate::sizing::suggest();
+                    say("config", "suggest", format!("{}\n{text}", path.display()));
+                    if !o.dry_run
+                        && prompt("Save these suggested settings?", &["Yes", "no"]) == Some(0)
+                    {
+                        let change =
+                            FileChange::new("config", path, None, Some(text.into_bytes()), 0o644);
+                        change.show();
+                        return Some(change);
+                    }
+                }
                 say(
                     "config",
                     "none",
-                    format!(
-                        "{} (no file: the defaults apply; --config FILE creates it)",
-                        path.display()
-                    ),
+                    format!("{} (no file, using defaults)", path.display()),
                 );
                 return None;
             };
@@ -1108,17 +1180,11 @@ fn plan_codex_removal(o: &Options, run: &mut Run) -> Vec<FileChange> {
 /// The `hooks.json` files Antigravity reads. `agy` reads only `<gemini dir>/config/hooks.json`:
 /// that of its own directory when started by hand, that of a T3 Code profile when T3 Code starts
 /// it with `--gemini-dir <profile>`. T3 Code makes a new profile when its provider settings
-/// change, so the profiles are looked up on every run. `install` creates no gemini directory:
-/// without one, Antigravity is not set up for the user.
+/// change, so the profiles are looked up on every run. A missing main directory is created
+/// only when a profile needs a link to it.
 fn antigravity_targets(o: &Options, install: bool, run: &mut Run) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    if install && !o.gemini_dir.is_dir() {
-        say(
-            "antigravity",
-            "skip",
-            format!("{} (no such directory)", o.gemini_dir.display()),
-        );
-    } else {
+    if !install || o.gemini_dir.is_dir() {
         files.push(o.gemini_dir.join("config").join("hooks.json"));
     }
     let profiles = o.t3_dir.join("userdata/providers/antigravity");
@@ -1146,6 +1212,13 @@ fn antigravity_targets(o: &Options, install: bool, run: &mut Run) -> Vec<PathBuf
         Err(e) if e.kind() == ErrorKind::NotFound => none(),
         Err(e) => run.problem("antigravity", format!("{}: {e}", profiles.display())),
     }
+    if files.is_empty() {
+        say(
+            "antigravity",
+            "skip",
+            format!("{} (no such directory)", o.gemini_dir.display()),
+        );
+    }
     // A gemini directory that is itself a T3 Code profile, or a link to one, is one file.
     let mut seen = Vec::new();
     files.retain(|file| {
@@ -1168,26 +1241,9 @@ fn identity(path: &Path) -> PathBuf {
     }
 }
 
-fn plan_antigravity(o: &Options, bin: &Path, run: &mut Run) -> Vec<FileChange> {
-    let command = hook_command(bin, "antigravity");
-    let mut changes = Vec::new();
-    for file in antigravity_targets(o, true, run) {
-        let add = |old: Option<&str>| edit::add_antigravity_hook(old, &command);
-        let Some(mut change) = plan_hook_file("antigravity", &file, add, run) else {
-            continue;
-        };
-        if let Some(dir) = change.path.parent().filter(|dir| !dir.exists()) {
-            change.note = format!("creates {}", dir.display());
-        }
-        change.show();
-        changes.push(change);
-    }
-    changes
-}
-
 const ANTIGRAVITY_NOTE: &str = "a running agy (T3 Code's) rewrites commands from its next \
 prompt on; conversations started from now on also get the explanation. A T3 Code profile created \
-later (when its Antigravity settings change) has no hook until `berth install` runs again";
+later (when its Antigravity settings change) needs `berth sync`";
 
 fn checks(o: &Options, bin: &Path, harnesses: &[&str], scratch: &Scratch, run: &mut Run) {
     let expected = format!("berth {}", env!("CARGO_PKG_VERSION"));
@@ -1211,58 +1267,52 @@ fn checks(o: &Options, bin: &Path, harnesses: &[&str], scratch: &Scratch, run: &
         ),
         Err(e) => run.problem("check", format!("{} does not run: {e}", bin.display())),
     }
-    let path: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).collect())
-        .unwrap_or_default();
-    let bin_dir = &o.bin_dir;
-    if path
-        .iter()
-        .any(|d| same_file(&d.to_string_lossy(), bin_dir))
-    {
-        say("check", "ok", format!("{} is on PATH", bin_dir.display()));
-        let first = path
-            .iter()
-            .filter(|d| d.is_absolute())
-            .map(|d| d.join("berth"))
-            .find(|p| {
-                fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-            });
-        if let Some(first) = first.filter(|f| !same_file(&f.to_string_lossy(), bin)) {
-            err!(
-                "berth: warning: `berth` on PATH is {}, not {}; the hooks name the installed \
-                 one by its path, but `berth status` typed in a shell runs the other",
-                first.display(),
-                bin.display()
-            );
-        }
-    } else {
-        err!(
-            "berth: warning: {} is not on PATH; the hooks do not need it (they name berth by \
-             its path), but `berth status` typed in a shell does",
-            bin_dir.display()
-        );
+    match check_path(bin) {
+        Ok(()) => say("check", "ok", format!("{} is on PATH", o.bin_dir.display())),
+        Err(e) => err!("berth: warning: {e}"),
     }
     for harness in harnesses {
-        match check_hook(bin, harness, &o.config_file, scratch) {
+        match check_hook(bin, harness, scratch) {
             Ok(result) => say("check", "ok", format!("berth hook {harness}: {result}")),
             Err(e) => run.problem("check", format!("berth hook {harness}: {e}")),
         }
     }
 }
 
-/// Pipes a `PreToolUse` event for `cargo build` into the installed hook, with the configuration
-/// it will use and a scratch runtime directory, and says what the hook made of it; for
-/// Antigravity also a `SessionStart` event, whose answer must inject the explanation.
-fn check_hook(
-    bin: &Path,
-    harness: &str,
-    config_file: &Path,
-    scratch: &Scratch,
-) -> Result<String, String> {
+fn check_path(bin: &Path) -> Result<(), String> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut first = None;
+    for candidate in std::env::split_paths(&path).map(|d| d.join("berth")) {
+        if same_file(&candidate.to_string_lossy(), bin) {
+            // npm exec prepends its temporary launcher to PATH for this process only.
+            if let Some(p) = first {
+                err!(
+                    "berth: warning: PATH selects {p} but hooks use {}",
+                    bin.display()
+                );
+            }
+            return Ok(());
+        }
+        if first.is_none()
+            && !candidate.ends_with("node_modules/.bin/berth")
+            && fs::metadata(&candidate)
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        {
+            first = Some(candidate.display().to_string());
+        }
+    }
+    Err(format!("{} is not on PATH", bin.display()))
+}
+
+/// A fresh installation can have no rules at all. Exercise the hook protocol with a known
+/// rule in the scratch directory, independently of the user's command patterns.
+fn check_hook(bin: &Path, harness: &str, scratch: &Scratch) -> Result<String, String> {
+    let config_file = scratch.0.join("probe.toml");
+    fs::write(&config_file, "shared = [\"cargo build\"]\n").map_err(|e| e.to_string())?;
     let cwd = scratch.dir("cwd")?;
     let cwd_text = cwd.to_string_lossy();
     let silent = "no rewrite (the hook printed no answer)";
-    let hook = |event: Value| run_hook(bin, harness, config_file, scratch, &cwd, &event);
+    let hook = |event: Value| run_hook(bin, harness, &config_file, scratch, &cwd, &event);
     let became = |command: &str| format!("`cargo build` becomes `{command}`");
     let rewritten = |command: &Value| {
         command

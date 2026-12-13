@@ -15,9 +15,18 @@ use std::path::{Path, PathBuf};
 /// The project of `dir`: the key of the `[project.<name>]` table whose `paths` hold the main
 /// repository, else the main repository's directory name, else `misc` outside a repository.
 pub fn of_dir(cfg: &Config, dir: &Path) -> String {
-    let Some(repository) = main_repository(dir) else {
-        return "misc".into();
+    locate(cfg, dir).0
+}
+
+/// Worktrees share machine settings with their main repository but have their own rules file.
+pub fn locate(cfg: &Config, dir: &Path) -> (String, Option<PathBuf>) {
+    let Some((root, repository)) = main_repository(dir) else {
+        return ("misc".into(), None);
     };
+    (project_name(cfg, &repository), Some(root))
+}
+
+fn project_name(cfg: &Config, repository: &Repository) -> String {
     for (name, project) in &cfg.project {
         if project
             .paths
@@ -46,7 +55,7 @@ struct Repository {
     bare: bool,
 }
 
-fn main_repository(dir: &Path) -> Option<Repository> {
+fn main_repository(dir: &Path) -> Option<(PathBuf, Repository)> {
     let dir = if dir.is_absolute() {
         dir.to_path_buf()
     } else {
@@ -58,41 +67,46 @@ fn main_repository(dir: &Path) -> Option<Repository> {
             continue;
         };
         if meta.is_dir() && dot_git.join("HEAD").exists() {
-            return Some(Repository {
-                path: canonical(work_tree),
-                bare: false,
-            });
+            return Some((
+                work_tree.to_path_buf(),
+                Repository {
+                    path: canonical(work_tree),
+                    bare: false,
+                },
+            ));
         }
-        if meta.is_file() {
-            return Some(from_git_file(work_tree, &dot_git));
+        if meta.is_file()
+            && let Some(repo) = from_git_file(work_tree, &dot_git)
+        {
+            return Some((work_tree.to_path_buf(), repo));
         }
     }
     None
 }
 
 /// The main repository of a work tree whose `.git` is a file.
-fn from_git_file(work_tree: &Path, dot_git: &Path) -> Repository {
+fn from_git_file(work_tree: &Path, dot_git: &Path) -> Option<Repository> {
     let own = || Repository {
         path: canonical(work_tree),
         bare: false,
     };
-    let Some(git_dir) = fs::read_to_string(dot_git)
-        .ok()
-        .and_then(|text| Some(work_tree.join(text.strip_prefix("gitdir:")?.trim())))
-    else {
-        return own();
-    };
-    let common = match fs::read_to_string(git_dir.join("commondir")) {
-        Ok(text) => git_dir.join(text.trim()),
-        Err(_) => match pruned_worktree_common_dir(&git_dir) {
+    let text = git_path_text(dot_git)?;
+    let dir = text.strip_prefix("gitdir:")?.trim();
+    if dir.is_empty() {
+        return None;
+    }
+    let git_dir = work_tree.join(dir);
+    let common = match git_path_text(&git_dir.join("commondir")) {
+        Some(text) => git_dir.join(text.trim()),
+        None => match pruned_worktree_common_dir(&git_dir) {
             Some(common) => common,
             // No commondir: a submodule or a `--separate-git-dir` repository, which is its own
             // repository rooted here.
-            None => return own(),
+            None => return Some(own()),
         },
     };
     let common = canonical(&common);
-    match common.file_name() {
+    Some(match common.file_name() {
         Some(name) if name == ".git" => Repository {
             path: common.parent().map_or(common.clone(), Path::to_path_buf),
             bare: false,
@@ -101,7 +115,25 @@ fn from_git_file(work_tree: &Path, dot_git: &Path) -> Repository {
             path: common,
             bare: true,
         },
+    })
+}
+
+// A checkout can supply both files. Avoid waiting on a pipe or reading an unbounded file.
+fn git_path_text(path: &Path) -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
     }
+    let mut text = String::new();
+    file.take(8193).read_to_string(&mut text).ok()?;
+    (text.len() <= 8192).then_some(text)
 }
 
 /// A worktree whose administrative directory was pruned still names its main repository in the
@@ -203,7 +235,7 @@ mod tests {
         for dir in [&main, &nested, &worktree, &worktree_nested] {
             assert_eq!(of_dir(&cfg, dir), "nx-rust.v2", "{}", dir.display());
             assert_eq!(
-                main_repository(dir).unwrap().path.join(".git"),
+                main_repository(dir).unwrap().1.path.join(".git"),
                 git_common_dir(dir)
             );
         }
@@ -215,6 +247,8 @@ mod tests {
         let dir = s.0.join("not/a/repo");
         fs::create_dir_all(&dir).unwrap();
         assert_eq!(of_dir(&Config::default(), &dir), "misc");
+        fs::write(dir.join(".git"), "unrelated file").unwrap();
+        assert_eq!(locate(&Config::default(), &dir).1, None);
         // An empty `.git` directory is not a repository, for git either.
         fs::create_dir_all(s.0.join("not/.git")).unwrap();
         assert_eq!(of_dir(&Config::default(), &dir), "misc");
