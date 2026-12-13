@@ -214,7 +214,8 @@ fn bad_configuration_or_arguments_change_nothing() {
     let hook = Hook::new(&dir).config("heavy = [");
     assert!(hook.bash("codex", "c", &dir.0, "cargo test").is_none());
     for args in [&["cursor"][..], &[][..], &["claude", "extra"][..]] {
-        let out = Hook::new(&dir).run(args, "{}");
+        // Usage errors return before reading stdin. Writing an event races the child exiting.
+        let out = Hook::new(&dir).run(args, "");
         assert!(out.status.success(), "{args:?}");
         assert!(out.stdout.is_empty());
         assert!(String::from_utf8_lossy(&out.stderr).starts_with("berth: "));
