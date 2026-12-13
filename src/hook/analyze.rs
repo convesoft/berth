@@ -2,72 +2,21 @@
 //! front of each heavy simple command, or refuse it and show the prefixed form.
 
 use super::pattern::Pattern;
-use super::rules::{self, Chain, Class, Flags, Runner};
+use super::policy::{Patterns, Rules};
+use super::rules::{self, Chain, Flags, Runner};
 use super::shell::{self, Construct, Place, Script, Simple, Word};
-use crate::config::Config;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
-
-/// The configured patterns, compiled once per event.
-pub struct Patterns {
-    light: Vec<Pattern>,
-    heavy: Vec<Pattern>,
-    projects: BTreeMap<String, ProjectPatterns>,
-    /// Some project table has patterns, so the project of a directory matters.
-    per_project: bool,
-}
-
-#[derive(Default)]
-struct ProjectPatterns {
-    heavy: Vec<Pattern>,
-    exclusive: Vec<Pattern>,
-    no_cache: Vec<Pattern>,
-}
-
-fn compile(list: &[String]) -> Vec<Pattern> {
-    list.iter().filter_map(|p| Pattern::parse(p)).collect()
-}
-
-impl Patterns {
-    pub fn new(cfg: &Config) -> Patterns {
-        let projects: BTreeMap<String, ProjectPatterns> = cfg
-            .project
-            .iter()
-            .map(|(name, p)| {
-                let patterns = ProjectPatterns {
-                    heavy: compile(&p.heavy),
-                    exclusive: compile(&p.exclusive),
-                    no_cache: compile(&p.no_cache),
-                };
-                (name.clone(), patterns)
-            })
-            .collect();
-        Patterns {
-            light: compile(&cfg.light),
-            heavy: compile(&cfg.heavy),
-            per_project: projects
-                .values()
-                .any(|p| !p.heavy.is_empty() || !p.exclusive.is_empty() || !p.no_cache.is_empty()),
-            projects,
-        }
-    }
-
-    /// The table of the project, else `[project.default]`.
-    fn project(&self, name: &str) -> Option<&ProjectPatterns> {
-        self.projects
-            .get(name)
-            .or_else(|| self.projects.get("default"))
-    }
-}
 
 pub struct Context<'a> {
     pub patterns: &'a Patterns,
     /// The working directory of the event.
     pub cwd: PathBuf,
     pub home: Option<PathBuf>,
-    /// The project of a directory (`project::of_dir` outside tests).
-    pub project_of: &'a dyn Fn(&Path) -> String,
+    /// The machine's project name and the current checkout's root.
+    pub project_of: &'a dyn Fn(&Path) -> (String, Option<PathBuf>),
+    pub explain: bool,
     /// The prefix to insert, quoted for the shell: `berth` or the path of this executable.
     pub prefix: String,
     /// The path of this executable, also recognised as an existing prefix.
@@ -147,6 +96,14 @@ pub fn analyze(cx: &Context, command: &str) -> Decision {
     if plan.edits.is_empty() {
         return Decision::Pass;
     }
+    if cx.explain {
+        let mode = match (plan.shared, plan.exclusive) {
+            (true, true) => "shared and exclusive",
+            (_, true) => "exclusive",
+            _ => "shared",
+        };
+        println!("Decision: {mode}");
+    }
     Decision::Rewrite {
         command: apply(command, &plan.edits),
         exclusive: plan.flags.exclusive,
@@ -168,6 +125,7 @@ enum Verdict {
     /// An existing prefix lacks these flags; they go after the word that ends at `at`.
     Upgrade {
         at: usize,
+        already_exclusive: bool,
         flags: Flags,
     },
     /// A heavy command in the arguments of `xargs` and the like; `at` is where the prefix goes in
@@ -215,6 +173,10 @@ enum Why {
 struct Plan {
     edits: Vec<(usize, String)>,
     why: Vec<Why>,
+    // Explain the resulting modes even when an existing exclusive prefix needs only
+    // --no-cache. The harness notification separately reports the flags we added.
+    shared: bool,
+    exclusive: bool,
     flags: Flags,
     time: bool,
     /// The edits cannot show the fix (`eval`).
@@ -229,17 +191,23 @@ fn prefix_text(prefix: &str, flags: Flags, dashdash: bool) -> String {
 
 impl Plan {
     fn add(&mut self, prefix: &str, verdict: Verdict, place: Place, time: bool) {
-        match verdict {
+        let exclusive = match verdict {
             Verdict::Pass => return,
             Verdict::Heavy { at, flags } => {
                 self.edits
                     .push((at.offset, prefix_text(prefix, flags, at.dashdash)));
                 self.flags |= flags;
                 self.time |= time;
+                flags.exclusive
             }
-            Verdict::Upgrade { at, flags } => {
+            Verdict::Upgrade {
+                at,
+                already_exclusive,
+                flags,
+            } => {
                 self.edits.push((at, flags.text().into()));
                 self.flags |= flags;
+                already_exclusive || flags.exclusive
             }
             Verdict::Runs { at, runner, flags } => {
                 match at {
@@ -252,7 +220,9 @@ impl Plan {
                 self.why.push(Why::Runner(runner));
                 return;
             }
-        }
+        };
+        self.exclusive |= exclusive;
+        self.shared |= !exclusive;
         if let Place::Closed(construct) = place {
             self.why.push(Why::Construct(construct));
         }
@@ -279,22 +249,41 @@ fn apply(command: &str, edits: &[(usize, String)]) -> String {
 
 struct Analyzer<'a> {
     cx: &'a Context<'a>,
-    projects: RefCell<HashMap<PathBuf, String>>,
+    projects: RefCell<HashMap<PathBuf, (String, Rules)>>,
 }
 
 impl Analyzer<'_> {
-    fn project(&self, dir: &Path) -> Option<&ProjectPatterns> {
-        let patterns = self.cx.patterns;
-        if !patterns.per_project {
-            return None;
+    /// An explicit skip also prevents looking inside a script. With no match we must
+    /// still look for configured commands in e.g. `bash -c`.
+    fn matched(&self, dir: &Path, matches: impl Fn(&Pattern) -> bool) -> Option<Found> {
+        let mut projects = self.projects.borrow_mut();
+        let (name, checkout) = projects.entry(dir.to_owned()).or_insert_with(|| {
+            let (name, root) = (self.cx.project_of)(dir);
+            if self.cx.explain {
+                println!("Project: {name}");
+            }
+            let rules = root
+                .as_deref()
+                .map(Rules::checkout)
+                .transpose()
+                .unwrap_or_else(|error| {
+                    if self.cx.explain {
+                        eprintln!("berth: ignoring {error}");
+                    }
+                    None
+                });
+            (name, rules.unwrap_or_default())
+        });
+        let Some(selection) = self.cx.patterns.classify(name, checkout, matches) else {
+            if self.cx.explain {
+                println!("Reason: No matching rule");
+            }
+            return Some(Found::default());
+        };
+        if self.cx.explain {
+            selection.explain();
         }
-        let name = self
-            .projects
-            .borrow_mut()
-            .entry(dir.to_path_buf())
-            .or_insert_with(|| (self.cx.project_of)(dir))
-            .clone();
-        patterns.project(&name)
+        selection.flags().map(|flags| Found { heavy: true, flags })
     }
 
     /// The directory after the `cd` commands in front of a command, from `base`.
@@ -319,10 +308,27 @@ impl Analyzer<'_> {
     fn verdict(&self, words: &[Word], timed: bool, dir: &Path, depth: usize) -> Verdict {
         let self_path = self.cx.self_path.as_deref();
         let chain = rules::chain(words, self_path);
+        if self.cx.explain {
+            let text: Vec<_> = words.iter().map(|w| w.text.as_str()).collect();
+            println!("Command: {}", text.join(" "));
+        }
         if chain.bypass || chain.empty {
+            if self.cx.explain {
+                println!(
+                    "Reason: {}",
+                    if chain.bypass {
+                        "BERTH_BYPASS=1"
+                    } else {
+                        "No command to wrap"
+                    }
+                );
+            }
             return Verdict::Pass;
         }
         if let Some(berth) = chain.berth {
+            if self.cx.explain {
+                println!("Existing prefix: berth{}", berth.flags.text());
+            }
             if berth.flags.exclusive && berth.flags.no_cache {
                 return Verdict::Pass;
             }
@@ -336,6 +342,7 @@ impl Analyzer<'_> {
             return if missing.any() {
                 Verdict::Upgrade {
                     at: words[berth.last].end,
+                    already_exclusive: berth.flags.exclusive,
                     flags: missing,
                 }
             } else {
@@ -365,9 +372,6 @@ impl Analyzer<'_> {
         }
     }
 
-    /// Help and version requests and `light` first, then the project's `exclusive` and
-    /// `no_cache`, then `heavy`, then the built-in list, then what a wrapper runs as a script or
-    /// command.
     fn classify(
         &self,
         words: &[Word],
@@ -385,37 +389,19 @@ impl Analyzer<'_> {
                 .chain(texts[chain.insert..].iter().copied())
                 .collect()
         });
-        let at = |patterns: &[Pattern]| {
-            patterns.iter().any(|pattern| {
-                chain
-                    .positions
-                    .iter()
-                    .any(|&p| pattern.matches(&texts[p..]))
-                    || timed.as_deref().is_some_and(|t| pattern.matches(t))
-            })
-        };
-        let help = chain
-            .positions
-            .iter()
-            .any(|&p| rules::asks_for_help(&texts[p + 1..]));
-        if help || at(&self.cx.patterns.light) {
-            return Kind::Cheap;
-        }
-        let project = self.project(dir);
-        let mut flags = Flags {
-            exclusive: project.is_some_and(|p| at(&p.exclusive)),
-            no_cache: project.is_some_and(|p| at(&p.no_cache)),
-        };
-        let mut heavy =
-            flags.any() || at(&self.cx.patterns.heavy) || project.is_some_and(|p| at(&p.heavy));
-        if !heavy {
-            let classes: Vec<Class> = chain
+        let Some(Found {
+            mut heavy,
+            mut flags,
+        }) = self.matched(dir, |pattern| {
+            chain
                 .positions
                 .iter()
-                .map(|&p| rules::builtin(&texts[p..]))
-                .collect();
-            heavy = classes.contains(&Class::Heavy) && !classes.contains(&Class::Light);
-        }
+                .any(|&p| pattern.matches(&texts[p..]))
+                || timed.as_deref().is_some_and(|t| pattern.matches(t))
+        })
+        else {
+            return Kind::Cheap;
+        };
         if depth < MAX_DEPTH {
             for script in &chain.scripts {
                 let found = self.scan(script, dir, depth + 1);
@@ -522,21 +508,9 @@ impl Analyzer<'_> {
             .filter(|t| !t.is_empty())
             .collect();
         let words: Vec<&str> = tokens.iter().map(String::as_str).collect();
-        let project = self.project(dir);
         (0..words.len()).find_map(|k| {
             let words = &words[k..];
-            let any = |patterns: &[Pattern]| patterns.iter().any(|p| p.matches(words));
-            if any(&self.cx.patterns.light) || rules::asks_for_help(&words[1..]) {
-                return None;
-            }
-            let flags = Flags {
-                exclusive: project.is_some_and(|p| any(&p.exclusive)),
-                no_cache: project.is_some_and(|p| any(&p.no_cache)),
-            };
-            let heavy = flags.any()
-                || any(&self.cx.patterns.heavy)
-                || project.is_some_and(|p| any(&p.heavy))
-                || rules::builtin(words) == Class::Heavy;
+            let Found { heavy, flags } = self.matched(dir, |p| p.matches(words))?;
             heavy.then(|| Crude {
                 flags,
                 words: words.iter().take(2).map(|w| w.to_string()).collect(),

@@ -15,9 +15,18 @@ use std::path::{Path, PathBuf};
 /// The project of `dir`: the key of the `[project.<name>]` table whose `paths` hold the main
 /// repository, else the main repository's directory name, else `misc` outside a repository.
 pub fn of_dir(cfg: &Config, dir: &Path) -> String {
-    let Some(repository) = main_repository(dir) else {
-        return "misc".into();
+    locate(cfg, dir).0
+}
+
+/// Worktrees share machine settings with their main repository but have their own rules file.
+pub fn locate(cfg: &Config, dir: &Path) -> (String, Option<PathBuf>) {
+    let Some((root, repository)) = main_repository(dir) else {
+        return ("misc".into(), None);
     };
+    (project_name(cfg, &repository), Some(root))
+}
+
+fn project_name(cfg: &Config, repository: &Repository) -> String {
     for (name, project) in &cfg.project {
         if project
             .paths
@@ -46,7 +55,7 @@ struct Repository {
     bare: bool,
 }
 
-fn main_repository(dir: &Path) -> Option<Repository> {
+fn main_repository(dir: &Path) -> Option<(PathBuf, Repository)> {
     let dir = if dir.is_absolute() {
         dir.to_path_buf()
     } else {
@@ -58,13 +67,16 @@ fn main_repository(dir: &Path) -> Option<Repository> {
             continue;
         };
         if meta.is_dir() && dot_git.join("HEAD").exists() {
-            return Some(Repository {
-                path: canonical(work_tree),
-                bare: false,
-            });
+            return Some((
+                work_tree.to_path_buf(),
+                Repository {
+                    path: canonical(work_tree),
+                    bare: false,
+                },
+            ));
         }
         if meta.is_file() {
-            return Some(from_git_file(work_tree, &dot_git));
+            return Some((work_tree.to_path_buf(), from_git_file(work_tree, &dot_git)));
         }
     }
     None
@@ -203,7 +215,7 @@ mod tests {
         for dir in [&main, &nested, &worktree, &worktree_nested] {
             assert_eq!(of_dir(&cfg, dir), "nx-rust.v2", "{}", dir.display());
             assert_eq!(
-                main_repository(dir).unwrap().path.join(".git"),
+                main_repository(dir).unwrap().1.path.join(".git"),
                 git_common_dir(dir)
             );
         }

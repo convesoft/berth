@@ -2,7 +2,9 @@
 
 use serde::Deserialize;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -25,10 +27,12 @@ pub struct Config {
     /// Environment added to every command berth runs.
     pub env: BTreeMap<String, String>,
     pub cache: Cache,
-    /// Command patterns the hook treats as heavy, for every project.
-    pub heavy: Vec<String>,
-    /// Command patterns that are never heavy (checked first).
-    pub light: Vec<String>,
+    #[serde(alias = "heavy")]
+    pub shared: Vec<String>,
+    #[serde(alias = "light")]
+    pub skip: Vec<String>,
+    pub exclusive: Vec<String>,
+    pub no_cache: Vec<String>,
     /// Settings per project; the key `default` applies to projects without their own table.
     pub project: BTreeMap<String, Project>,
 }
@@ -65,8 +69,10 @@ pub struct Project {
     pub memory_high: Option<String>,
     /// Command patterns that are measurements: they run in exclusive mode.
     pub exclusive: Vec<String>,
-    /// Further heavy command patterns of this project.
-    pub heavy: Vec<String>,
+    #[serde(alias = "heavy")]
+    pub shared: Vec<String>,
+    #[serde(alias = "light")]
+    pub skip: Vec<String>,
     /// Command patterns that are cold-build measurements: the hook adds `--no-cache`.
     pub no_cache: Vec<String>,
 }
@@ -83,8 +89,10 @@ impl Default for Config {
             nest_under: vec!["app-t3code-agents.slice".into()],
             env: BTreeMap::from([("CARGO_BUILD_JOBS".to_string(), "8".to_string())]),
             cache: Cache::default(),
-            heavy: Vec::new(),
-            light: Vec::new(),
+            shared: Vec::new(),
+            skip: Vec::new(),
+            exclusive: Vec::new(),
+            no_cache: Vec::new(),
             project: BTreeMap::new(),
         }
     }
@@ -120,4 +128,45 @@ pub fn runtime_dir() -> Option<PathBuf> {
         return Some(PathBuf::from(p));
     }
     std::env::var_os("XDG_RUNTIME_DIR").map(|d| PathBuf::from(d).join("berth"))
+}
+
+/// Repositories can classify commands, never change the environment or resource limits.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CheckoutRules {
+    pub shared: Vec<String>,
+    pub skip: Vec<String>,
+    pub exclusive: Vec<String>,
+    pub no_cache: Vec<String>,
+}
+
+impl CheckoutRules {
+    pub fn load(path: &Path) -> Result<Self, String> {
+        // A checkout may be untrusted. Never follow a link, wait on a FIFO or read
+        // unbounded input on the hook's critical path.
+        const LIMIT: u64 = 64 * 1024;
+        let file = match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e.to_string()),
+        };
+        if !file
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.len() <= LIMIT)
+        {
+            return Err("expected a regular file of at most 64 KiB".into());
+        }
+        let mut text = String::new();
+        file.take(LIMIT + 1)
+            .read_to_string(&mut text)
+            .map_err(|e| e.to_string())?;
+        if text.len() as u64 > LIMIT {
+            return Err("file exceeds 64 KiB".into());
+        }
+        toml::from_str(&text).map_err(|e| e.message().to_string())
+    }
 }

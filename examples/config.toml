@@ -1,7 +1,5 @@
-# berth configuration for this machine's two projects, mara and nx-rust.
-# Copy it to ~/.config/berth/config.toml, or point BERTH_CONFIG at it.
-# The pattern language is described in README.md, "Command patterns".
-
+# Machine settings for ~/.config/berth/config.toml. Adjust to the hardware.
+# Copy a project's example to .berth.toml at the root of that checkout.
 # Sized from measurements on this machine on 2026-11-15 (README.md, "Sizing").
 # Four heavy commands at once gave the best throughput; with four `nx-rust` suites at once the
 # heavy work peaked at 7.8 GB and each suite took 1.65 times its time alone.
@@ -11,74 +9,12 @@ slots = 4
 memory_high = "9G"
 memory_max = "11G"
 
-# Commands that are never heavy, whatever project they run in.
-light = [
-  # mara, scripts/verify.sh (branch plan-execution-architecture): `check` only compares the
-  # hashes of a stored receipt and builds nothing.
-  "scripts/verify.sh check",
-  # nx-rust: the verdaccio registry for the e2e tests is a server that runs until stopped; it
-  # must not hold a slot.
-  "nx local-registry",
-  "nx run *:local-registry",
-]
-
 # Four slots times eight jobs is the machine's 32 threads. On mara, 8 jobs and 32 jobs gave the
 # same build time (11.4 s and 11.1 s), with less memory at 8.
 [env]
 CARGO_BUILD_JOBS = "8"
 
-# Projects without a table of their own, including scratch copies under $TMPDIR (project
-# `misc`), where the timing spikes of nx-rust may run "on a real workspace".
 [project.default]
 # Soft ceiling per project: two `nx-rust` suites at once peaked at 6.4 GB and run unthrottled;
 # a project that runs more is slowed before it takes the memory of the others.
 memory_high = "7G"
-exclusive = [
-  "hyperfine",
-  "cargo bench",
-  "time cargo affected",
-]
-# Cold-build measurements, which the hook runs as `berth --no-cache` (without build caches).
-# Neither project has one today; a script that times a build from scratch would go here:
-# no_cache = ["scripts/cold-build.sh"]
-
-[project.mara]
-exclusive = [
-  # crates/mara/tests/performance (branch chore/clear-worktree-for-rewrite, which AGENTS.md
-  # there runs as `cargo test --package mara --test performance --release --locked`) times the
-  # real binary in CPU time and asserts on growth per corpus doubling. Its scaling tests are
-  # `#[cfg_attr(debug_assertions, ignore)]`, so they run in every release-profile test run that
-  # includes the target: `--test performance`, `-p mara`, `--workspace`, or no selection at the
-  # workspace root. Debug runs (`cargo test --workspace --locked`) only count work and stay
-  # shared. A release run of another package alone also matches; that costs a wait, not a
-  # failure.
-  "cargo {test,t} {--release,-r,--profile=release}",
-  "cargo {test,t} --profile release",
-  "cargo nextest run {--release,-r,--cargo-profile=release}",
-  "cargo nextest run --cargo-profile release",
-  "hyperfine",
-]
-heavy = [
-  # scripts/verify.sh (branch plan-execution-architecture) runs cargo build, clippy, nextest and
-  # doctests, all in the debug profile: heavy, but no mode of it runs the performance test.
-  "scripts/verify.sh",
-]
-
-[project.nx-rust]
-exclusive = [
-  # The plugin infers a `bench` target (`cargo bench`, `parallelism: false`) for crates with
-  # benches, such as the fixture crate nx-rust/test/fixtures/binary-tests/rust/crates/benched.
-  # No checked-in test asserts on time.
-  "cargo bench",
-  "nx bench",
-  "nx *:bench",
-  "nx *:bench:*",
-  "nx {-t,--target,--targets} *bench*",
-  "nx {--target,--targets}=*bench*",
-  # Spikes .zban/nxr-3qe5zj.md and .zban/nxr-3k3z1j.md time `cargo affected status`, `collect`
-  # and `collect --diff` by hand, against a plain full test run. (.zban/nxr-4t05gq.md compares
-  # selections, not times.)
-  "hyperfine",
-  "time cargo affected",
-  "time cargo {test,nextest}",
-]
