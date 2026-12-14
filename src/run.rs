@@ -13,6 +13,9 @@ const BUSY: u8 = 75;
 /// Exit status when the command cannot be started.
 const CANNOT_RUN: u8 = 127;
 
+// @mara implements REQ-QUEUE-FAILURE
+// @mara implements REQ-NESTED-SLOT
+// @mara implements REQ-COMMAND
 pub fn main(args: &[String]) -> ExitCode {
     let mut exclusive = false;
     let mut no_cache = false;

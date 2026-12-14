@@ -1,0 +1,89 @@
+format_version = 1
+schema = ".mara/schema.toml"
+
+[documents]
+format_version = 1
+include = ["docs/**/*.mara.md"]
+
+[code]
+format_version = 1
+
+[code.languages.rust]
+include = ["src/**/*.rs", "tests/**/*.rs"]
+comment_prefixes = ["//", "///"]
+
+[rules]
+programs = [".mara/rules/*.dl"]
+
+[queries.requirement-basis]
+program = ".mara/rules/invariants.dl"
+relation = "requirement_basis"
+description = "Each basis candidate of a requirement, with its type, relation, and status"
+
+[queries.relation-lifecycle]
+program = ".mara/rules/invariants.dl"
+relation = "relation_lifecycle"
+description = "Each classified link of an item, with target, both statuses, and lifecycle class"
+
+[queries.enforcement-links]
+program = ".mara/rules/grounding.dl"
+relation = "code_enforcement_links"
+description = "All @mara code links (implements, enforces, verifies) pointing to a requirement or decision"
+
+[views.grounding]
+program = ".mara/rules/grounding.dl"
+relation = "grounding"
+description = "Governing intent fences for a requirement or decision: self, ancestor REQs, parent GOALs, governing ADRs, and active RISKs"
+
+[views.file-grounding]
+program = ".mara/rules/grounding.dl"
+relation = "file_grounding"
+description = "Governing intent fences for one touched repo-relative code path (pass --input path=src/foo.rs, --input path=src, or --input path=src/)"
+inputs = ["path"]
+
+[views.enforcement-map]
+program = ".mara/rules/grounding.dl"
+relation = "enforcement_map"
+description = "Live rule-to-enforcement table for every non-retired requirement and decision"
+
+[invariants.requirement-has-basis]
+program = ".mara/rules/invariants.dl"
+relation = "requirement_without_basis"
+severity = "error"
+message = "Accepted requirement has no accepted basis: link `Contributes to` an accepted Goal, `Decomposes` or `Derives from` an accepted Requirement, `Mitigates` an accepted Risk, justify it with an accepted Decision, or keep it Draft"
+
+[invariants.requirement-enforced]
+program = ".mara/rules/invariants.dl"
+relation = "unenforced_requirement"
+severity = "error"
+message = "Accepted requirement has no automated check: add an `@mara enforces` or `@mara verifies` code marker, document the gap with an accepted Risk (`Kind: verification-gap`) + accepting Decision, or keep the requirement Draft"
+
+[invariants.structural-enforcement]
+program = ".mara/rules/invariants.dl"
+relation = "missing_structural_enforcement"
+severity = "error"
+message = "Accepted item with `Enforcement: structural` has no `@mara enforces` code marker (type, visibility boundary, lint, or CI check): add one, document the gap with an accepted Risk (`Kind: verification-gap`) + accepting Decision, or keep it Draft"
+
+[invariants.decision-enforced]
+program = ".mara/rules/invariants.dl"
+relation = "unenforced_decision"
+severity = "error"
+message = "Accepted decision with `Enforcement: behavioral` has no `@mara enforces` or `@mara verifies` code marker: add one, remove the `Enforcement` field if it is a pure scope/tradeoff decision, document a Risk (`Kind: verification-gap`) + accepting Decision, or keep it Draft"
+
+[invariants.risk-has-target]
+program = ".mara/rules/invariants.dl"
+relation = "risk_without_target"
+severity = "error"
+message = "Accepted risk threatens no accepted Goal, Requirement, or Decision: add `Threatens` to one, or keep the risk Draft"
+
+[invariants.links-to-accepted]
+program = ".mara/rules/invariants.dl"
+relation = "link_to_unaccepted"
+severity = "error"
+message = "Accepted item links through a strict relation (`Contributes to`, `Decomposes`, `Derives from`, `Threatens`, `Mitigates`, `Accepts`) to an item that is not accepted: accept the target, remove the link, or keep this item Draft"
+
+[invariants.supersedes-retired]
+program = ".mara/rules/invariants.dl"
+relation = "unretired_supersession"
+severity = "error"
+message = "Accepted or retired item supersedes an item that is not retired: retire the superseded item or remove the `Supersedes` link"

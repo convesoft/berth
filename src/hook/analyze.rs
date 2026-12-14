@@ -47,6 +47,7 @@ pub enum Decision {
     },
 }
 
+// @mara implements REQ-REWRITE
 pub fn analyze(cx: &Context, command: &str) -> Decision {
     let a = Analyzer {
         cx,

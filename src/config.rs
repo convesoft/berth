@@ -139,6 +139,7 @@ pub fn runtime_dir() -> Option<PathBuf> {
     std::env::var_os("XDG_RUNTIME_DIR").map(|d| PathBuf::from(d).join("berth"))
 }
 
+// @mara enforces REQ-CHECKOUT-RULES
 /// Repositories can classify commands, never change the environment or resource limits.
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]

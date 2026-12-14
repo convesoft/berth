@@ -339,6 +339,7 @@ fn worktrees_share_dependency_entries_and_rustc_runs_in_the_command_scope() {
     assert_eq!(cgroup, stdout(&out));
 }
 
+// @mara verifies REQ-NO-CACHE
 #[test]
 fn no_cache_runs_without_caches_but_queued_and_in_a_scope() {
     if !prerequisites() {

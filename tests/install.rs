@@ -261,6 +261,7 @@ fn a_fresh_install_into_empty_directories_creates_every_file() {
     );
 }
 
+// @mara verifies REQ-DRY-RUN
 #[test]
 fn dry_run_shows_the_plan_and_changes_nothing() {
     let f = Fixture::new();
@@ -300,6 +301,7 @@ fn dry_run_shows_the_plan_and_changes_nothing() {
     assert_eq!(f.snapshot(), before);
 }
 
+// @mara verifies REQ-HOOK-SETUP
 #[test]
 fn a_second_install_changes_nothing() {
     let f = Fixture::new();
@@ -315,6 +317,7 @@ fn a_second_install_changes_nothing() {
     assert!(!text.contains("wrote"), "{text}");
 }
 
+// @mara verifies REQ-HOOK-SETUP
 #[test]
 fn other_keys_and_hooks_survive_and_uninstall_restores_the_file_byte_for_byte() {
     let f = Fixture::new();
@@ -602,6 +605,7 @@ fn codex_trust_as_the_only_hooks_entry_comes_and_goes_byte_for_byte() {
     assert_eq!(f.read("codex/hooks.json"), HOOKS_JSON);
 }
 
+// @mara verifies REQ-HOOK-SETUP
 #[test]
 fn codex_uninstall_moves_the_trust_of_hooks_added_after_berth() {
     if !codex_available("codex_uninstall_moves_trust") {
@@ -973,6 +977,7 @@ fn antigravity_hooks_go_into_the_gemini_dir_and_every_t3_profile() {
     assert!(!f.path("bin/berth").exists());
 }
 
+// @mara verifies REQ-HOOK-SETUP
 #[test]
 fn antigravity_keeps_other_named_hooks_and_comes_back_byte_for_byte() {
     let f = Fixture::new();
@@ -1192,6 +1197,7 @@ fn an_antigravity_hooks_file_that_is_a_symlink_is_changed_where_it_points() {
     assert_eq!(f.read("dotfiles/hooks.json"), "{}\n");
 }
 
+// @mara verifies REQ-DRY-RUN
 #[test]
 fn sync_links_new_profiles_and_uninstall_keeps_the_shared_file() {
     let f = Fixture::new();

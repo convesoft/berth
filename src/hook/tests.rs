@@ -264,6 +264,7 @@ fn check(cwd: &str, command: &str, expect: &Expect, decision: &Decision) {
     }
 }
 
+// @mara verifies REQ-REWRITE
 #[test]
 fn table() {
     for (cwd, command, expect) in TABLE {

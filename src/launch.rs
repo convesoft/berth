@@ -48,6 +48,7 @@ const MOVE_TIMEOUT: Duration = Duration::from_secs(1);
 /// `/proc/self/cgroup` costs microseconds.
 const MOVE_POLL: Duration = Duration::from_micros(250);
 
+// @mara implements REQ-SCOPE-FAILURE
 /// The command, to be spawned by the caller. Call it when the command may start: it moves the
 /// calling process into the command's scope, which the command inherits.
 pub fn command(cfg: &Config, project: &str, argv: &[String]) -> Command {

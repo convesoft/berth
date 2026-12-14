@@ -1,0 +1,307 @@
+.once
+// Grounding views and enforcement map for agent context loading and audits.
+
+.include "mara.dl"
+.include "invariants.dl"
+
+// Optional request input for file-based grounding (repo-relative: `--input path=src/foo.rs`, `--input path=src`, or `--input path=src/`).
+.decl path(path: Path)
+
+// Upward requirement ancestry (self + transitive decomposes / derives_from).
+.decl req_ancestry_rel(relation: Rel)
+req_ancestry_rel("decomposes").
+req_ancestry_rel("derives_from").
+
+.decl direct_req_up(subject: Mid, ancestor: Mid)
+direct_req_up(R, R) :- item(R, "requirement", _, _, _, _).
+direct_req_up(R, A) :-
+    direct_req_up(R, X),
+    edge(Rel, X, A, _, _),
+    req_ancestry_rel(Rel),
+    item(A, "requirement", _, _, _, _).
+
+.decl req_up(subject: Mid, ancestor: Mid)
+req_up(R, A) :- direct_req_up(R, A).
+req_up(R, A) :-
+    req_up(R, X),
+    edge(Rel, X, A, _, _),
+    req_ancestry_rel(Rel),
+    item(A, "requirement", _, _, _, _).
+req_up(R, A) :-
+    mitigated_risk(R, K),
+    edge("threatens", K, A, _, _),
+    item(A, "requirement", _, St, _, _),
+    St != "retired".
+
+.decl mitigated_risk(subject: Mid, risk: Mid)
+mitigated_risk(R, K) :-
+    req_up(R, A),
+    edge("mitigates", A, K, _, _),
+    item(K, "risk", _, St, _, _),
+    St != "retired".
+
+// Nodes governing a subject REQ or ADR:
+// - for REQ: itself, ancestor REQs, parent GOALs, justifying ADRs, mitigated RISKs
+// - for ADR: itself, parent GOALs, justified GOALs/REQs
+.decl governing_goal(subject: Mid, goal: Mid)
+governing_goal(R, G) :-
+    req_up(R, A),
+    edge("contributes_to", A, G, _, _),
+    item(G, "goal", _, S, _, _),
+    S != "retired".
+governing_goal(R, G) :-
+    mitigated_risk(R, K),
+    edge("threatens", K, G, _, _),
+    item(G, "goal", _, S, _, _),
+    S != "retired".
+governing_goal(D, G) :-
+    item(D, "decision", _, _, _, _),
+    edge("contributes_to", D, G, _, _),
+    item(G, "goal", _, S, _, _),
+    S != "retired".
+governing_goal(D, G) :-
+    item(D, "decision", _, _, _, _),
+    edge("justifies", D, G, _, _),
+    item(G, "goal", _, S, _, _),
+    S != "retired".
+governing_goal(D, G) :-
+    item(D, "decision", _, _, _, _),
+    edge("justifies", D, R, _, _),
+    governing_goal(R, G).
+
+// Scope nodes whose threats/justifications apply to a subject.
+.decl scope_node(subject: Mid, node: Mid)
+scope_node(R, A) :- req_up(R, A).
+scope_node(D, D) :- item(D, "decision", _, _, _, _).
+scope_node(S, G) :- governing_goal(S, G).
+
+.decl governing_adr(subject: Mid, adr: Mid)
+governing_adr(S, D) :-
+    scope_node(S, N),
+    edge("justifies", D, N, _, _),
+    item(D, "decision", _, St, _, _),
+    St != "retired",
+    D != S.
+governing_adr(R, D) :-
+    mitigated_risk(R, K),
+    edge("threatens", K, D, _, _),
+    item(D, "decision", _, St, _, _),
+    St != "retired",
+    D != R.
+
+.decl active_risk(subject: Mid, risk: Mid, threatened: Mid)
+active_risk(S, K, N) :-
+    scope_node(S, N),
+    edge("threatens", K, N, _, _),
+    item(K, "risk", _, St, _, _),
+    St != "retired".
+active_risk(S, K, D) :-
+    governing_adr(S, D),
+    edge("threatens", K, D, _, _),
+    item(K, "risk", _, St, _, _),
+    St != "retired".
+
+// ADRs that accept an active risk in scope are also relevant context.
+governing_adr(S, D) :-
+    active_risk(S, K, _),
+    edge("accepts", D, K, _, _),
+    item(D, "decision", _, St, _, _),
+    St != "retired",
+    D != S.
+
+.decl risk_has_accepter(risk: Mid)
+risk_has_accepter(K) :- risk_accepted_by(K, _).
+
+.decl risk_detail(risk: Mid, detail: symbol)
+risk_detail(K, cat("accepted-by:", DI)) :-
+    risk_accepted_by(K, D),
+    item(D, "decision", DI, _, _, _).
+risk_detail(K, "no-accepting-adr") :-
+    item(K, "risk", _, _, _, _),
+    !risk_has_accepter(K).
+
+.decl required_enforcement(mid: Mid, level: symbol)
+required_enforcement(M, L) :-
+    item(M, T, _, _, _, _),
+    enforceable_type(T),
+    field(M, "enforcement", L).
+required_enforcement(R, "any") :-
+    item(R, "requirement", _, _, _, _),
+    !field(R, "enforcement", _).
+required_enforcement(D, "none") :-
+    item(D, "decision", _, _, _, _),
+    !field(D, "enforcement", _).
+
+// View: grounding (filter by `--id REQ-...` or `--id ADR-...`).
+// Returns the subject and every governing GOAL, parent REQ, ADR, and active RISK in one call.
+.decl grounding_fence(subject: Mid, fence: Mid, role: symbol, id: Id, type: Type, status: Status, title: symbol, detail: symbol)
+grounding_fence(S, S, "self", I, T, St, Title, Detail) :-
+    item(S, T, I, St, _, _),
+    enforceable_type(T),
+    St != "retired",
+    title(S, Title),
+    required_enforcement(S, Level),
+    Detail = cat("enforcement:", Level).
+grounding_fence(S, A, "parent_req", I, "requirement", St, Title, "ancestor") :-
+    direct_req_up(S, A),
+    A != S,
+    item(A, "requirement", I, St, _, _),
+    St != "retired",
+    title(A, Title).
+grounding_fence(S, A, "related_req", I, "requirement", St, Title, "via-mitigated-risk") :-
+    req_up(S, A),
+    A != S,
+    !direct_req_up(S, A),
+    item(A, "requirement", I, St, _, _),
+    St != "retired",
+    title(A, Title).
+grounding_fence(S, G, "goal", I, "goal", St, Title, "parent-goal") :-
+    governing_goal(S, G),
+    item(G, "goal", I, St, _, _),
+    title(G, Title).
+grounding_fence(S, D, "adr", I, "decision", St, Title, "governing-adr") :-
+    governing_adr(S, D),
+    item(D, "decision", I, St, _, _),
+    title(D, Title).
+grounding_fence(S, K, "risk", I, "risk", St, Title, Detail) :-
+    active_risk(S, K, N),
+    item(K, "risk", I, St, _, _),
+    title(K, Title),
+    item(N, _, NI, _, _, _),
+    risk_detail(K, RD),
+    Detail = cat("threatens:", cat(NI, cat(" (", cat(RD, ")")))).
+
+.decl grounding(subject: Mid, role: symbol, id: Id, type: Type, status: Status, title: symbol, detail: symbol)
+grounding(S, Role, I, T, St, Title, Detail) :-
+    grounding_fence(S, _, Role, I, T, St, Title, Detail).
+
+// Path matching: normalize leading `./` prefixes, then match exact file path or directory prefix (with or without trailing `/`).
+.decl norm_query_step(raw: Path, norm: Path)
+norm_query_step(Q, Q) :-
+    path(Q).
+norm_query_step(Q, substr(N, 2, strlen(N) - 2)) :-
+    norm_query_step(Q, N),
+    strlen(N) >= 2,
+    substr(N, 0, 2) = "./".
+
+.decl has_dot_slash_prefix(p: Path)
+has_dot_slash_prefix(N) :-
+    norm_query_step(_, N),
+    strlen(N) >= 2,
+    substr(N, 0, 2) = "./".
+
+.decl norm_query(norm: Path)
+norm_query(N) :-
+    norm_query_step(_, N),
+    !has_dot_slash_prefix(N).
+
+.decl path_match(code_path: Path, query_path: Path)
+path_match(P, N) :-
+    code_link(_, _, P, _, _, _),
+    norm_query(N),
+    P = N.
+path_match(P, N) :-
+    code_link(_, _, P, _, _, _),
+    norm_query(N),
+    strlen(N) > 0,
+    substr(N, strlen(N) - 1, 1) = "/",
+    strlen(P) >= strlen(N),
+    substr(P, 0, strlen(N)) = N.
+path_match(P, N) :-
+    code_link(_, _, P, _, _, _),
+    norm_query(N),
+    strlen(N) > 0,
+    substr(N, strlen(N) - 1, 1) != "/",
+    N != ".",
+    strlen(P) > strlen(N),
+    substr(P, 0, strlen(N) + 1) = cat(N, "/").
+path_match(P, ".") :-
+    code_link(_, _, P, _, _, _),
+    norm_query(".").
+path_match(P, Q) :-
+    code_link(_, _, P, _, _, _),
+    path(Q),
+    strlen(Q) > 0,
+    norm_query_step(Q, "").
+
+.decl file_subject(subject: Mid)
+file_subject(S) :-
+    code_link(_, S, P, _, _, _),
+    path_match(P, _),
+    item(S, T, _, St, _, _),
+    enforceable_type(T),
+    St != "retired".
+
+// View: file-grounding (one repo-relative path per call: `--input path=src/foo.rs`, `--input path=src`, or `--input path=src/`).
+// Starts from the matched code path (or directory prefix) and returns deduplicated governing fences (each row keyed by the fence item's MID).
+.decl file_grounding(item: Mid, role: symbol, id: Id, type: Type, status: Status, title: symbol, detail: symbol)
+file_grounding(F, "attached", I, T, St, Title, Detail) :-
+    file_subject(S),
+    grounding_fence(S, F, "self", I, T, St, Title, Detail).
+file_grounding(F, Role, I, T, St, Title, Detail) :-
+    file_subject(S),
+    grounding_fence(S, F, Role, I, T, St, Title, Detail),
+    Role != "self",
+    !file_subject(F).
+
+// View: enforcement-map (live rule-to-enforcement table for every non-retired REQ and ADR).
+.decl link_count(mid: Mid, rel: Rel, n: number)
+link_count(M, Rel, N) :-
+    item(M, T, _, St, _, _),
+    enforceable_type(T),
+    St != "retired",
+    (Rel = "implements"; Rel = "enforces"; Rel = "verifies"),
+    N = count : { code_link(Rel, M, _, _, _, _) }.
+
+.decl enforcement_state(mid: Mid, state: symbol)
+enforcement_state(M, "structural") :-
+    item(M, T, _, St, _, _), enforceable_type(T), St != "retired",
+    structurally_enforced(M).
+enforcement_state(M, "behavioral") :-
+    item(M, T, _, St, _, _), enforceable_type(T), St != "retired",
+    !structurally_enforced(M), behaviorally_verified(M).
+enforcement_state(M, "risk-accepted") :-
+    item(M, T, _, St, _, _), enforceable_type(T), St != "retired",
+    !has_enforcement(M), accepted_risk_exception(M).
+enforcement_state(M, "n/a") :-
+    item(M, "decision", _, St, _, _), St != "retired",
+    !field(M, "enforcement", _), !has_enforcement(M), !accepted_risk_exception(M).
+enforcement_state(M, "unenforced") :-
+    item(M, "requirement", _, St, _, _), St != "retired",
+    !has_enforcement(M), !accepted_risk_exception(M), source_complete("code").
+enforcement_state(M, "unenforced") :-
+    item(M, "decision", _, St, _, _), St != "retired",
+    field(M, "enforcement", _), !has_enforcement(M), !accepted_risk_exception(M), source_complete("code").
+enforcement_state(M, "unavailable") :-
+    item(M, "requirement", _, St, _, _), St != "retired",
+    !has_enforcement(M), !accepted_risk_exception(M), !source_complete("code").
+enforcement_state(M, "unavailable") :-
+    item(M, "decision", _, St, _, _), St != "retired",
+    field(M, "enforcement", _), !has_enforcement(M), !accepted_risk_exception(M), !source_complete("code").
+
+.decl risk_exception_label(mid: Mid, label: symbol)
+risk_exception_label(M, "yes") :-
+    item(M, T, _, St, _, _), enforceable_type(T), St != "retired",
+    accepted_risk_exception(M).
+risk_exception_label(M, "no") :-
+    item(M, T, _, St, _, _), enforceable_type(T), St != "retired",
+    !accepted_risk_exception(M).
+
+.decl enforcement_map(item: Mid, id: Id, type: Type, status: Status, required: symbol, state: symbol, enforces: number, verifies: number, implements: number, risk_exception: symbol)
+enforcement_map(M, I, T, St, Req, State, NE, NV, NI, RE) :-
+    item(M, T, I, St, _, _),
+    enforceable_type(T),
+    St != "retired",
+    required_enforcement(M, Req),
+    enforcement_state(M, State),
+    link_count(M, "enforces", NE),
+    link_count(M, "verifies", NV),
+    link_count(M, "implements", NI),
+    risk_exception_label(M, RE).
+
+// Query: enforcement-links (all code links for a REQ or ADR).
+.decl code_enforcement_links(item: Mid, id: Id, relation: Rel, path: Path, line: number, declaration: symbol)
+code_enforcement_links(M, I, Rel, P, L, Decl) :-
+    code_link(Rel, M, P, L, _, Decl),
+    item(M, T, I, _, _, _),
+    enforceable_type(T).

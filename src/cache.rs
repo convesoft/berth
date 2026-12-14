@@ -70,6 +70,7 @@ pub fn no_cache_requested(flag: bool) -> bool {
     flag || std::env::var_os(NO_CACHE_ENV).is_some_and(|v| v == "1")
 }
 
+// @mara implements REQ-NO-CACHE
 /// The changes for a command run without build caches. No sccache wrapper, whoever set it, and
 /// Nx skips its cache, reading and writing nothing; nested Nx runs inherit both.
 pub fn without_caches() -> Vec<EnvChange> {

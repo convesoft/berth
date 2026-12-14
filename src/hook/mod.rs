@@ -29,6 +29,7 @@ enum Harness {
     Antigravity,
 }
 
+// @mara implements REQ-HOOK-FAILURE
 pub fn main(args: &[String]) -> ExitCode {
     let harness = match args {
         [h] if h == "claude" => Harness::Claude,
@@ -77,6 +78,7 @@ fn decide(command: &str, cwd: PathBuf) -> Option<Decision> {
     Some(evaluate(command, cwd, &config::load().ok()?, false))
 }
 
+// @mara implements REQ-EXPLAIN
 fn evaluate(command: &str, cwd: PathBuf, cfg: &config::Config, explain: bool) -> Decision {
     let patterns = Patterns::new(cfg);
     let self_path = std::env::current_exe()

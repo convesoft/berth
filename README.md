@@ -677,6 +677,18 @@ about 10% more memory and CPU time), so 8 stays: four slots of eight jobs are th
 `cargo build`, `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt`. See
 `AGENTS.md` for the rules that keep tests away from the live machine state.
 
+[zban](https://github.com/convesoft/zban) stores [issues](.zban/) in Git.
+[Mara](https://github.com/convesoft/mara) links [Berth contracts](docs/index.mara.md) to Rust
+code and tests. Both tools are optional for building and running Berth.
+Run these commands at the checkout root to find the queue rules, tests, and related work.
+
+```sh
+mara query view file-grounding --input path=src/slots.rs
+mara get REQ-QUEUE-ORDER
+mara query execute enforcement-links --id REQ-QUEUE-ORDER
+zban list --all --search queue
+```
+
 See [Releasing Berth](RELEASE.md) for the npm packages, smoke tests and release workflow.
 
 ## License

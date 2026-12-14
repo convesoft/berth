@@ -3,6 +3,19 @@
 Read [README.md](README.md) first. It specifies the CLI and hook behavior. Keep it current
 when the interface changes. Read [RELEASE.md](RELEASE.md) for packaging and publishing work.
 
+## Issues and contracts
+
+- Search prior work with `zban list --all --search <term>`. Claim or create an issue for
+  nontrivial changes. Record the outcome and checks before marking it done. Commit the
+  issue with the change.
+- Before editing, run `mara query view file-grounding --input path=<path>` with a path
+  relative to the checkout root. If empty, try the parent directory and `mara search <term>`.
+  Read the matching contracts with `mara get <ID>`.
+- Keep [Mara contracts](docs/index.mara.md) in sync with the README. Link new requirements
+  to a goal or another accepted basis. Mark the implementation with `@mara implements`,
+  tests with `@mara verifies`, and structural checks with `@mara enforces`, followed by the
+  item ID. Accept a draft once its checks pass.
+
 ## Design
 
 - Keep the launcher and hooks in one fast Rust 2024 binary on stable Rust. The npm launcher
@@ -36,6 +49,8 @@ when the interface changes. Read [RELEASE.md](RELEASE.md) for packaging and publ
 
 ## Verification and delivery
 
+- Run `mara schema validate`, `mara project validate`, and `zban check`. Use
+  `mara query view enforcement-map` to review coverage.
 - Keep unit tests beside the code and process-level tests in `tests/`. Run `cargo fmt --check`,
   `cargo clippy --all-targets -- -D warnings` and `cargo test`. For packaging changes also run
   `cargo build --release --locked`, `node npm/pack.mjs` and `node npm/smoke.mjs` on Linux.

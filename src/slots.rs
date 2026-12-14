@@ -215,6 +215,7 @@ fn enqueue(
     Ok((ticket, message))
 }
 
+// @mara implements REQ-QUEUE-FAILURE
 fn wait(
     dir: &Path,
     slots: u32,
@@ -278,6 +279,7 @@ fn switch(ticket: Ticket, state: State) -> Outcome {
     }
 }
 
+// @mara implements REQ-QUEUE-ORDER
 /// Whether the waiting ticket `seq` may start now.
 fn may_start(entries: &[Entry], seq: u64, slots: u32) -> bool {
     let Some(me) = entries
@@ -332,6 +334,7 @@ pub struct Holder {
     pub exclusive: bool,
 }
 
+// @mara implements REQ-NESTED-SLOT
 /// The slot this process runs inside, if any: `BERTH_SLOT` names the ticket of the `berth` that
 /// runs the command this process descends from, and it counts only while that ticket is locked
 /// and running. A stale value grants nothing once that command has ended, and a forged one
