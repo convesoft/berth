@@ -86,6 +86,8 @@ pub fn sync(args: &[String]) -> ExitCode {
     setup("sync", args)
 }
 
+// @mara implements REQ-DRY-RUN
+// @mara implements REQ-HOOK-SETUP
 fn setup(action: &str, args: &[String]) -> ExitCode {
     let o = match options(args, true) {
         Ok(o) => o,
@@ -194,6 +196,8 @@ fn setup(action: &str, args: &[String]) -> ExitCode {
     run.finish("berth is installed", "the installation is incomplete")
 }
 
+// @mara implements REQ-DRY-RUN
+// @mara implements REQ-HOOK-SETUP
 pub fn uninstall(args: &[String]) -> ExitCode {
     let o = match options(args, false) {
         Ok(o) => o,

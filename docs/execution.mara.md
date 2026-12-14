@@ -1,0 +1,107 @@
+# Command execution
+
+Use `berth status` to see which commands hold slots and which are waiting.
+See [wait limits](../README.md#wait-limits) before setting a command timeout.
+
+## Requirements
+
+---
+
+<a id="01M9T4WTG1H75HATAA7X4H2X1S"></a>
+
+### Give measurements priority over shared waiters
+
+| Type | Requirement |
+| --- | --- |
+| ID | REQ-QUEUE-ORDER |
+| Status | Accepted |
+| Enforcement | Behavioral |
+| Contributes to | [GOAL-SHARED-MACHINE](product.mara.md#01M9T4WHM56TGHD87PXD1X6WN5) |
+
+Berth grants at most `slots` shared slots at once. A waiting exclusive command
+blocks new shared grants and starts only after running commands finish.
+Within each mode, Berth grants slots in arrival order.
+
+---
+
+<a id="01M9T4XFN981MJ8Y77H5CQ88XE"></a>
+
+### Protect measurements when the queue is unavailable
+
+| Type | Requirement |
+| --- | --- |
+| ID | REQ-QUEUE-FAILURE |
+| Status | Accepted |
+| Enforcement | Behavioral |
+| Contributes to | [GOAL-SHARED-MACHINE](product.mara.md#01M9T4WHM56TGHD87PXD1X6WN5) |
+
+If configuration or queue access fails, or the applicable wait limit expires,
+Berth warns and runs a shared command without a slot. Under the same conditions,
+a top-level exclusive request exits 75 without running the command.
+`BERTH_BYPASS=1` skips the queue in either mode.
+
+---
+
+<a id="01M9T4XFNN2FY1CM39Q2W03B2X"></a>
+
+### Reuse a live outer slot
+
+| Type | Requirement |
+| --- | --- |
+| ID | REQ-NESTED-SLOT |
+| Status | Accepted |
+| Enforcement | Behavioral |
+| Contributes to | [GOAL-SHARED-MACHINE](product.mara.md#01M9T4WHM56TGHD87PXD1X6WN5) |
+
+A nested invocation runs immediately when `BERTH_SLOT` identifies a live
+running command. Stale or waiting tickets grant no access. Inside a shared
+slot, a nested `--exclusive` request runs with a warning that it lacks exclusivity.
+
+---
+
+<a id="01M9T4XFP1J6P5QAC1H22X96ER"></a>
+
+### Preserve the command and its result
+
+| Type | Requirement |
+| --- | --- |
+| ID | REQ-COMMAND |
+| Status | Accepted |
+| Enforcement | Behavioral |
+| Contributes to | [GOAL-AGENT-CONTROL](product.mara.md#01M9T4WTFT353FVQVT65V76B60) |
+
+Berth preserves arguments, working directory, and standard streams. It returns
+the command's exit status or 128 plus the signal number if a signal kills it.
+
+---
+
+<a id="01M9T4XFPMQD4E1TXENNPPRRZC"></a>
+
+### Run once if systemd cannot create a scope
+
+| Type | Requirement |
+| --- | --- |
+| ID | REQ-SCOPE-FAILURE |
+| Status | Accepted |
+| Enforcement | Behavioral |
+| Contributes to | [GOAL-AGENT-CONTROL](product.mara.md#01M9T4WTFT353FVQVT65V76B60) |
+
+If Berth cannot enter a systemd scope, it reports the failure once on stderr.
+It runs the command once outside the scope and returns the command's status.
+
+---
+
+<a id="01M9T4XFQ48MD69N8BH2K9D7AV"></a>
+
+### Keep cold builds in the queue
+
+| Type | Requirement |
+| --- | --- |
+| ID | REQ-NO-CACHE |
+| Status | Accepted |
+| Enforcement | Behavioral |
+| Contributes to | [GOAL-SHARED-MACHINE](product.mara.md#01M9T4WHM56TGHD87PXD1X6WN5) |
+
+`--no-cache` and `BERTH_NO_CACHE=1` disable the sccache wrapper and tell Nx
+to skip its cache. The command keeps its queue and scope rules. Nested calls
+inherit the cache settings.

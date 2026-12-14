@@ -1,0 +1,91 @@
+format_version = 1
+statuses = ["draft", "accepted", "retired"]
+
+[types.goal]
+id_prefix = "GOAL-"
+description = "A durable product principle, outcome, or trade-off priority."
+
+[types.requirement]
+id_prefix = "REQ-"
+description = "One short, testable observable contract or invariant the system must hold."
+
+[types.requirement.fields.enforcement]
+kind = "enum"
+values = ["structural", "behavioral"]
+
+[types.decision]
+id_prefix = "ADR-"
+description = "An architectural or scope choice with explicit non-goals and one-line rejected alternatives."
+
+[types.decision.fields.enforcement]
+kind = "enum"
+values = ["structural", "behavioral"]
+
+[types.risk]
+id_prefix = "RISK-"
+description = "An accepted limit, known failure mode, unautomated verification gap, or boundary hazard."
+
+[types.risk.fields.kind]
+kind = "enum"
+values = ["operational", "verification-gap"]
+
+[relations.contributes_to]
+inverse = "contributed_to_by"
+description = "The requirement or decision serves the target goal."
+targets = { requirement = ["goal"], decision = ["goal"] }
+
+[relations.decomposes]
+inverse = "decomposed_by"
+description = "The requirement is a constituent part of the parent requirement."
+targets = { requirement = ["requirement"] }
+same_type = true
+acyclic = true
+
+[relations.derives_from]
+inverse = "gives_rise_to"
+description = "The requirement follows analytically from the target requirement."
+targets = { requirement = ["requirement"] }
+same_type = true
+acyclic = true
+
+[relations.justifies]
+inverse = "justified_by"
+description = "The decision supplies rationale or scope boundaries for the target."
+targets = { decision = ["goal", "requirement"] }
+
+[relations.threatens]
+inverse = "threatened_by"
+description = "The risk could prevent, degrade, or leave unautomated the target."
+targets = { risk = ["goal", "requirement", "decision"] }
+
+[relations.mitigates]
+inverse = "mitigated_by"
+description = "The requirement reduces the likelihood or impact of the target risk."
+targets = { requirement = ["risk"] }
+
+[relations.accepts]
+inverse = "accepted_by"
+description = "The decision explicitly tolerates the target risk as it stands."
+targets = { decision = ["risk"] }
+
+[relations.supersedes]
+inverse = "superseded_by"
+description = "The item replaces an older item of the same type while preserving history."
+targets = { goal = ["goal"], requirement = ["requirement"], decision = ["decision"], risk = ["risk"] }
+same_type = true
+acyclic = true
+
+[relations.implements]
+inverse = "implemented_by"
+description = "Production code realizes the requirement or decision (encouraged on boundary declarations for grounding)."
+targets = { code = ["requirement", "decision"] }
+
+[relations.enforces]
+inverse = "enforced_by"
+description = "Static or structural check (architecture/visibility boundary, type invariant, custom lint, CI check) makes violating the target unwritable."
+targets = { code = ["requirement", "decision"] }
+
+[relations.verifies]
+inverse = "verified_by"
+description = "Behavioral or runtime check (unit, integration, e2e, property/fuzz test, or verification harness) catches violations when run."
+targets = { code = ["requirement", "decision"] }

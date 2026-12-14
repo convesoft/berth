@@ -37,13 +37,19 @@ jobs:
             sudo apt-get install -y dbus-user-session
           fi
           # Ubuntu 22.04 normally delegates only memory and pids to the user manager.
-          manager="user@$(id -u).service"
+          manager="user@$UID.service"
           sudo mkdir -p "/run/systemd/system/$manager.d"
           printf '[Service]\nDelegate=cpu memory pids\nCPUWeight=100\n' | sudo tee "/run/systemd/system/$manager.d/berth.conf"
           sudo systemctl daemon-reload
-          # A pre-existing user manager discovered its controllers before the drop-in.
-          # Restart it on this disposable VM so it sees the new delegation.
-          sudo systemctl restart "$manager"
+          export XDG_RUNTIME_DIR="/run/user/$UID"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          # Refresh controller discovery without tearing down the runner's active cgroup.
+          if systemctl is-active --quiet "$manager"; then
+            systemctl --user daemon-reexec
+          elif ! sudo systemctl start "$manager"; then
+            sudo journalctl -b -u "$manager" --no-pager -n 30
+            exit 1
+          fi
           group=$(systemctl show "$manager" --property=ControlGroup --value)
           controllers="/sys/fs/cgroup$group/cgroup.controllers"
           cat "$controllers"
@@ -53,8 +59,6 @@ jobs:
               exit 1
             fi
           done
-          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
           systemd-run --user --wait --pipe --collect --working-directory="$PWD" \
             --setenv=PATH="$PATH" --setenv=TMPDIR="$RUNNER_TEMP" \
             "$(command -v cargo)" +stable test --locked

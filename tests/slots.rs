@@ -228,6 +228,7 @@ fn kill(pid: u32, signal: i32) {
     assert_eq!(unsafe { libc::kill(pid as libc::pid_t, signal) }, 0);
 }
 
+// @mara verifies REQ-QUEUE-ORDER
 #[test]
 fn at_most_slots_commands_run_at_once() {
     let mut env = Env::new("slots = 2\nwait_shared_secs = 120\n");
@@ -267,6 +268,7 @@ fn at_most_slots_commands_run_at_once() {
     assert_eq!(most, 2, "{log:?}");
 }
 
+// @mara verifies REQ-QUEUE-ORDER
 #[test]
 fn waiters_start_in_arrival_order_and_print_their_position_when_it_changes() {
     let mut env = Env::new("slots = 1\nwait_shared_secs = 120\n");
@@ -306,6 +308,7 @@ fn waiters_start_in_arrival_order_and_print_their_position_when_it_changes() {
     assert_eq!(stderr_lines(&d), expected, "stderr of d: {d}");
 }
 
+// @mara verifies REQ-NESTED-SLOT
 #[test]
 fn nested_call_runs_at_once_in_the_outer_slot() {
     let env = Env::new("slots = 1\nwait_shared_secs = 120\n");
@@ -330,6 +333,7 @@ fn nested_call_runs_at_once_in_the_outer_slot() {
     );
 }
 
+// @mara verifies REQ-NESTED-SLOT
 #[test]
 fn stale_or_forged_slot_names_grant_nothing() {
     let mut env = Env::new("slots = 1\nwait_shared_secs = 120\n");
@@ -364,6 +368,7 @@ fn stale_or_forged_slot_names_grant_nothing() {
     }
 }
 
+// @mara verifies REQ-QUEUE-ORDER
 #[test]
 fn exclusive_waits_for_running_commands_holds_back_later_ones_and_overtakes_earlier_ones() {
     let mut env = Env::new("slots = 2\nwait_shared_secs = 120\nwait_exclusive_secs = 120\n");
@@ -405,6 +410,7 @@ fn exclusive_waits_for_running_commands_holds_back_later_ones_and_overtakes_earl
     }
 }
 
+// @mara verifies REQ-QUEUE-ORDER
 #[test]
 fn exclusive_commands_run_one_after_another_in_arrival_order() {
     let mut env = Env::new("slots = 2\nwait_shared_secs = 120\nwait_exclusive_secs = 120\n");
@@ -432,6 +438,7 @@ fn exclusive_commands_run_one_after_another_in_arrival_order() {
     assert!(env.index("start x2") > env.index("end x1"));
 }
 
+// @mara verifies REQ-QUEUE-FAILURE
 #[test]
 fn shared_command_runs_anyway_after_the_wait_limit_even_behind_a_measurement() {
     let mut env = Env::new("slots = 1\nwait_shared_secs = 1\n");
@@ -453,6 +460,7 @@ fn shared_command_runs_anyway_after_the_wait_limit_even_behind_a_measurement() {
     }
 }
 
+// @mara verifies REQ-QUEUE-FAILURE
 #[test]
 fn exclusive_command_gives_up_after_its_wait_limit_without_running() {
     let mut env = Env::new("slots = 1\nwait_exclusive_secs = 1\n");
@@ -548,6 +556,7 @@ fn running_as_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
+// @mara verifies REQ-QUEUE-FAILURE
 #[test]
 fn unusable_runtime_directory_fails_open_for_shared_and_refuses_exclusive() {
     if running_as_root() {
@@ -616,6 +625,7 @@ fn nested_call_is_recognised_in_a_read_only_runtime_directory() {
     assert_eq!(env.stderr("o"), "");
 }
 
+// @mara verifies REQ-QUEUE-FAILURE
 #[test]
 fn invalid_configuration_fails_open_for_shared_and_refuses_exclusive() {
     for config in ["slots = \"many\"\n", "slots = 0\n", "no_such_key = 1\n"] {
@@ -635,6 +645,7 @@ fn invalid_configuration_fails_open_for_shared_and_refuses_exclusive() {
     }
 }
 
+// @mara verifies REQ-QUEUE-FAILURE
 #[test]
 fn bypass_runs_directly_without_queue_or_messages() {
     let mut env = Env::new("slots = 1\nwait_exclusive_secs = 120\n");
@@ -661,6 +672,7 @@ fn bypass_runs_directly_without_queue_or_messages() {
     env.release("h");
 }
 
+// @mara verifies REQ-COMMAND
 #[test]
 fn exit_status_and_death_by_signal_pass_through() {
     let env = Env::new("");
@@ -679,6 +691,7 @@ fn exit_status_and_death_by_signal_pass_through() {
     assert!(text(&out.stderr).starts_with("berth: cannot run /nonexistent/command: "));
 }
 
+// @mara verifies REQ-COMMAND
 #[test]
 fn stdin_stdout_stderr_arguments_and_directory_pass_through() {
     let env = Env::new("");

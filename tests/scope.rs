@@ -556,6 +556,7 @@ fn run_once_without_scope(s: &Sandbox, env: &[(&str, String)]) -> String {
     err
 }
 
+// @mara verifies REQ-SCOPE-FAILURE
 /// No user bus: the command runs once, without a scope, with its own exit status, after one
 /// line from berth.
 #[test]
@@ -609,6 +610,7 @@ fn scope_that_never_arrives_runs_the_command_once() {
     );
 }
 
+// @mara verifies REQ-SCOPE-FAILURE
 /// systemd answers but refuses the scope: the same, with systemd's reason.
 #[test]
 fn refused_scope_runs_the_command_once() {

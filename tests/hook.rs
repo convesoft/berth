@@ -147,6 +147,7 @@ fn codex_rewrite_allows() {
     assert_eq!(o["updatedInput"]["command"], format!("{} pnpm test", exe()));
 }
 
+// @mara verifies REQ-REWRITE
 #[test]
 fn refusal_in_both_formats() {
     let dir = Dir::new();
@@ -173,6 +174,7 @@ fn refusal_in_both_formats() {
     }
 }
 
+// @mara verifies REQ-HOOK-FAILURE
 #[test]
 fn cheap_commands_and_other_tools_pass_silently() {
     let dir = Dir::new();
@@ -204,6 +206,7 @@ fn cheap_commands_and_other_tools_pass_silently() {
     }
 }
 
+// @mara verifies REQ-HOOK-FAILURE
 #[test]
 fn bad_configuration_or_arguments_change_nothing() {
     let dir = Dir::new();
@@ -501,6 +504,7 @@ fn antigravity_rewrite_asks_with_the_new_command_line_only() {
     );
 }
 
+// @mara verifies REQ-REWRITE
 #[test]
 fn antigravity_refusal_carries_the_example_and_the_short_explanation() {
     let dir = Dir::new();
@@ -526,6 +530,7 @@ fn antigravity_refusal_carries_the_example_and_the_short_explanation() {
     assert!(reason.contains("machine busy, retry later"), "{reason}");
 }
 
+// @mara verifies REQ-HOOK-FAILURE
 /// Antigravity denies a call whose hook prints JSON without `decision`, so every pass and every
 /// error prints nothing at all.
 #[test]
@@ -628,6 +633,7 @@ fn antigravity_finds_the_project_where_the_command_runs() {
     );
 }
 
+// @mara verifies REQ-CLASSIFICATION
 #[test]
 fn no_rules_leave_even_unsafe_shell_constructs_alone() {
     let dir = Dir::new();
@@ -648,6 +654,7 @@ fn no_rules_leave_even_unsafe_shell_constructs_alone() {
     assert_eq!(hook.bash("codex", "pass", &dir.0, "cargo test"), None);
 }
 
+// @mara verifies REQ-CLASSIFICATION
 #[test]
 fn machine_matches_win_over_checkout_rules_and_all_other_commands_pass() {
     let dir = Dir::new();
@@ -718,6 +725,7 @@ fn cd_to_a_worktree_uses_its_own_rules_and_the_main_project_name() {
     );
 }
 
+// @mara verifies REQ-CHECKOUT-RULES
 #[test]
 fn invalid_checkout_files_are_ignored_and_machine_rules_still_apply() {
     let dir = Dir::new();
@@ -750,6 +758,7 @@ fn invalid_checkout_files_are_ignored_and_machine_rules_still_apply() {
     assert_eq!(hook.bash("claude", "bad", &dir.0, "test"), None);
 }
 
+// @mara verifies REQ-EXPLAIN
 #[test]
 fn explain_reports_the_same_rules_and_rewrite_without_executing_the_command() {
     let dir = Dir::new();

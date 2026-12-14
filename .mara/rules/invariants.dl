@@ -1,0 +1,155 @@
+.once
+// Lean template knowledge, lifecycle, and enforcement invariants.
+// Evaluated by `mara project validate` and `mara item validate`.
+
+.include "mara.dl"
+
+.decl accepted(mid: Mid, type: Type)
+accepted(M, T) :- item(M, T, _, "accepted", _, _).
+
+// Requirement basis candidates (all statuses, for inspection queries).
+.decl requirement_basis_rel(relation: Rel, type: Type)
+requirement_basis_rel("contributes_to", "goal").
+requirement_basis_rel("decomposes", "requirement").
+requirement_basis_rel("derives_from", "requirement").
+requirement_basis_rel("mitigates", "risk").
+
+.decl requirement_basis(requirement: Mid, basis: Mid, type: Type, relation: Rel, status: Status)
+requirement_basis(R, B, T, Rel, S) :-
+    item(R, "requirement", _, _, _, _),
+    edge(Rel, R, B, _, _),
+    requirement_basis_rel(Rel, T),
+    item(B, T, _, S, _, _).
+requirement_basis(R, D, "decision", "justifies", S) :-
+    item(R, "requirement", _, _, _, _),
+    edge("justifies", D, R, _, _),
+    item(D, "decision", _, S, _, _).
+
+.decl has_accepted_requirement_basis(requirement: Mid)
+has_accepted_requirement_basis(R) :- requirement_basis(R, _, _, _, "accepted").
+
+// Invariant: requirement-has-basis
+.decl requirement_without_basis(requirement: Mid)
+requirement_without_basis(R) :-
+    accepted(R, "requirement"),
+    !has_accepted_requirement_basis(R).
+
+// Relation lifecycle classification.
+.decl relation_class(relation: Rel, class: symbol)
+relation_class("contributes_to", "strict").
+relation_class("decomposes", "strict").
+relation_class("derives_from", "strict").
+relation_class("threatens", "strict").
+relation_class("mitigates", "strict").
+relation_class("accepts", "strict").
+relation_class("justifies", "developmental").
+relation_class("supersedes", "replacement").
+
+.decl relation_lifecycle(source: Mid, relation: Rel, target: Mid, source_status: Status, target_status: Status, class: symbol)
+relation_lifecycle(S, Rel, T, SS, TS, C) :-
+    edge(Rel, S, T, _, _),
+    relation_class(Rel, C),
+    item(S, _, _, SS, _, _),
+    item(T, _, _, TS, _, _).
+
+// Invariant: links-to-accepted
+.decl link_to_unaccepted(source: Mid)
+link_to_unaccepted(S) :-
+    relation_lifecycle(S, _, _, "accepted", TS, "strict"),
+    TS != "accepted".
+
+// Invariant: supersedes-retired
+.decl unretired_supersession(source: Mid)
+unretired_supersession(S) :-
+    relation_lifecycle(S, _, _, "accepted", TS, "replacement"),
+    TS != "retired".
+unretired_supersession(S) :-
+    relation_lifecycle(S, _, _, "retired", TS, "replacement"),
+    TS != "retired".
+
+// Invariant: risk-has-target
+.decl risk_target_type(type: Type)
+risk_target_type("goal").
+risk_target_type("requirement").
+risk_target_type("decision").
+
+.decl threatens_accepted(risk: Mid)
+threatens_accepted(K) :-
+    edge("threatens", K, T, _, _),
+    accepted(T, Type),
+    risk_target_type(Type).
+
+.decl risk_without_target(risk: Mid)
+risk_without_target(K) :-
+    accepted(K, "risk"),
+    !threatens_accepted(K).
+
+// Code-backed enforcement facts.
+.decl enforceable_type(type: Type)
+enforceable_type("requirement").
+enforceable_type("decision").
+
+.decl structurally_enforced(mid: Mid)
+structurally_enforced(M) :-
+    code_link("enforces", M, _, _, _, _),
+    item(M, T, _, _, _, _),
+    enforceable_type(T).
+
+.decl behaviorally_verified(mid: Mid)
+behaviorally_verified(M) :-
+    code_link("verifies", M, _, _, _, _),
+    item(M, T, _, _, _, _),
+    enforceable_type(T).
+
+.decl has_enforcement(mid: Mid)
+has_enforcement(M) :- structurally_enforced(M).
+has_enforcement(M) :- behaviorally_verified(M).
+
+// Explicit, auditable escape hatch: an accepted verification-gap RISK threatens the item,
+// and an accepted ADR explicitly accepts that RISK. Ordinary operational RISKs do not waive enforcement.
+.decl risk_accepted_by(risk: Mid, decision: Mid)
+risk_accepted_by(K, D) :-
+    edge("accepts", D, K, _, _),
+    accepted(D, "decision"),
+    item(K, "risk", _, _, _, _).
+
+.decl accepted_risk_exception(mid: Mid)
+accepted_risk_exception(M) :-
+    edge("threatens", K, M, _, _),
+    accepted(K, "risk"),
+    field(K, "kind", "verification-gap"),
+    risk_accepted_by(K, D),
+    D != M.
+
+// Invariant: requirement-enforced
+// Every accepted REQ must have `@mara enforces` or `@mara verifies`,
+// unless covered by an accepted `Kind: verification-gap` RISK + accepting ADR.
+.decl unenforced_requirement(requirement: Mid)
+unenforced_requirement(R) :-
+    accepted(R, "requirement"),
+    source_complete("code"),
+    !has_enforcement(R),
+    !accepted_risk_exception(R).
+
+// Invariant: structural-enforcement
+// Any accepted REQ or ADR marked `enforcement: structural` must have `@mara enforces`
+// (blocking regression back to test-only checks), unless covered by an accepted `Kind: verification-gap` RISK + accepting ADR.
+.decl missing_structural_enforcement(item: Mid)
+missing_structural_enforcement(M) :-
+    accepted(M, T),
+    enforceable_type(T),
+    field(M, "enforcement", "structural"),
+    source_complete("code"),
+    !structurally_enforced(M),
+    !accepted_risk_exception(M).
+
+// Invariant: decision-enforced
+// Any accepted ADR marked `enforcement: behavioral` must have `@mara enforces` or `@mara verifies`,
+// unless covered by an accepted `Kind: verification-gap` RISK + accepting ADR.
+.decl unenforced_decision(decision: Mid)
+unenforced_decision(D) :-
+    accepted(D, "decision"),
+    field(D, "enforcement", "behavioral"),
+    source_complete("code"),
+    !has_enforcement(D),
+    !accepted_risk_exception(D).

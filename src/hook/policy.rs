@@ -53,6 +53,7 @@ impl Patterns {
         Self { global, projects }
     }
 
+    // @mara implements REQ-CLASSIFICATION
     pub fn classify<'a>(
         &'a self,
         name: &str,
@@ -97,6 +98,7 @@ impl Patterns {
 }
 
 impl Rules {
+    // @mara implements REQ-CHECKOUT-RULES
     pub fn checkout(root: &Path) -> Result<Rules, String> {
         let file = root.join(".berth.toml");
         let p = CheckoutRules::load(&file).map_err(|e| format!("{}: {e}", file.display()))?;
