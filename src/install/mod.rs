@@ -7,6 +7,7 @@ mod diff;
 mod edit;
 
 use crate::config;
+use crate::ui::{Format, Tone, clean, style};
 use codex::{AppServer, Hook};
 use serde_json::{Value, json};
 use std::fs;
@@ -16,13 +17,28 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
 const USAGE: &str = "\
-usage: berth install|sync [--dry-run] [--bin-dir DIR] [--config-dir DIR] [--config FILE]
-                     [--claude-dir DIR] [--codex-home DIR] [--gemini-dir DIR] [--t3-dir DIR]
-                     [--no-claude] [--no-codex] [--no-antigravity]
-                     [--agy-profiles=symlink|separate|skip]
-       berth doctor|uninstall [--dry-run] [--bin-dir DIR] [--config-dir DIR]
-                       [--claude-dir DIR] [--codex-home DIR] [--gemini-dir DIR] [--t3-dir DIR]
-                       [--no-claude] [--no-codex] [--no-antigravity]";
+Setup and diagnosis
+  berth install | sync       Install or update Berth and its hooks
+  berth uninstall            Remove Berth and its registrations
+  berth doctor               Check settings, hooks and resources
+
+Output
+  --dry-run                  Preview setup or removal with file diffs
+  --plain                    Print plain text and skip prompts
+  --json                     Print a machine-readable report (doctor only)
+
+Install and sync
+  --config FILE              Copy settings if no config exists
+  --agy-profiles POLICY      Choose symlink, separate or skip for T3 profiles
+
+Paths and agents
+  --bin-dir DIR              Installation directory
+  --config-dir DIR           Directory containing berth/config.toml
+  --claude-dir DIR           Claude Code settings directory
+  --codex-home DIR           Codex home
+  --gemini-dir DIR           Antigravity home
+  --t3-dir DIR               T3 Code home
+  --no-claude | --no-codex | --no-antigravity   Skip an agent";
 
 /// Output that cannot be written (a closed pipe) is dropped: it must not stop a run halfway.
 macro_rules! out {
@@ -38,6 +54,7 @@ macro_rules! err {
 }
 
 mod diagnose;
+mod menu;
 pub use diagnose::doctor;
 
 /// Exit status when a step could not be done, so the installation or removal is incomplete.
@@ -56,7 +73,15 @@ enum Profiles {
     Skip,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Action {
+    Setup,
+    Uninstall,
+    Doctor,
+}
+
 struct Options {
+    format: Format,
     profiles: Profiles,
     dry_run: bool,
     bin_dir: PathBuf,
@@ -71,6 +96,15 @@ struct Options {
     claude: bool,
     codex: bool,
     antigravity: bool,
+}
+
+impl Options {
+    fn interactive(&self) -> bool {
+        !self.dry_run
+            && self.format == Format::Terminal
+            && std::io::stdin().is_terminal()
+            && std::io::stderr().is_terminal()
+    }
 }
 
 enum Parsed {
@@ -89,7 +123,7 @@ pub fn sync(args: &[String]) -> ExitCode {
 // @mara implements REQ-DRY-RUN
 // @mara implements REQ-HOOK-SETUP
 fn setup(action: &str, args: &[String]) -> ExitCode {
-    let o = match options(args, true) {
+    let o = match options(args, Action::Setup) {
         Ok(o) => o,
         Err(code) => return code,
     };
@@ -100,15 +134,13 @@ fn setup(action: &str, args: &[String]) -> ExitCode {
             return ExitCode::from(INCOMPLETE);
         }
     };
-    let mut run = Run::default();
-    if o.dry_run {
-        out!("berth {action} --dry-run: the plan; nothing is changed");
-    } else {
-        out!("berth {action}: the plan");
-    }
+    let mut run = Run::start(&o, action);
     let bin = o.bin_dir.join("berth");
     let binary = plan_binary(&bin, &mut run);
-    let config = plan_config(&o, &mut run);
+    let config = match plan_config(&o, &mut run) {
+        Ok(config) => config,
+        Err(code) => return code,
+    };
     let hooks_allowed = binary.is_some();
     if !hooks_allowed && (o.claude || o.codex || o.antigravity) {
         run.problem(
@@ -117,7 +149,7 @@ fn setup(action: &str, args: &[String]) -> ExitCode {
         );
     }
     let claude = match (o.claude, hooks_allowed) {
-        (false, _) => skip("claude", "--no-claude"),
+        (false, _) => run.skip("claude", "--no-claude"),
         (true, false) => None,
         (true, true) => {
             let command = hook_command(&bin, "claude");
@@ -127,19 +159,22 @@ fn setup(action: &str, args: &[String]) -> ExitCode {
                 |old| edit::add_hook(old, "claude", &command),
                 &mut run,
             )
-            .inspect(FileChange::show)
+            .inspect(|c| c.show(&run))
         }
     };
     let codex = match (o.codex, hooks_allowed) {
-        (false, _) => skip("codex", "--no-codex"),
+        (false, _) => run.skip("codex", "--no-codex"),
         (true, false) => None,
         (true, true) => plan_codex(&o, &bin, &scratch, &mut run),
     };
     let antigravity = if o.antigravity && hooks_allowed {
-        antigravity::plan(&o, &bin, &mut run)
+        match antigravity::plan(&o, &bin, &mut run) {
+            Ok(plan) => plan,
+            Err(code) => return code,
+        }
     } else {
         if !o.antigravity {
-            skip::<()>("antigravity", "--no-antigravity");
+            run.skip::<()>("antigravity", "--no-antigravity");
         }
         antigravity::Plan::default()
     };
@@ -149,7 +184,7 @@ fn setup(action: &str, args: &[String]) -> ExitCode {
             "dry run: nothing was changed; the installation would be incomplete",
         );
     }
-    out!("applying:");
+    run.section("Results", "applying:");
     let binary_ready = binary.is_some_and(|b| b.apply(&mut run));
     if let Some(c) = config {
         c.apply(&mut run);
@@ -173,25 +208,39 @@ fn setup(action: &str, args: &[String]) -> ExitCode {
     if antigravity.apply(&mut run) {
         harnesses.push("antigravity");
     }
-    out!("checks:");
+    if !run.terminal {
+        out!("checks:");
+    }
     checks(&o, &bin, &harnesses, &scratch, &mut run);
     if harnesses.contains(&"claude") {
-        say(
+        run.say(
             "note",
             "",
-            "running Claude Code sessions use the hook from their next command on",
+            if run.terminal {
+                "Claude Code uses the hook on the next command."
+            } else {
+                "running Claude Code sessions use the hook from their next command on"
+            },
         );
     }
     if harnesses.contains(&"codex") {
-        say(
+        run.say(
             "note",
             "",
-            "a running Codex app server (T3 Code's) uses the hook in threads started or \
-             resumed from now on; threads it already has open run without it until it restarts",
+            if run.terminal {
+                "Codex uses the hook in new or resumed threads.\nRestart its app server for already open threads."
+            } else {
+                "a running Codex app server (T3 Code's) uses the hook in threads started or \
+             resumed from now on; threads it already has open run without it until it restarts"
+            },
         );
     }
     if harnesses.contains(&"antigravity") {
-        say("note", "", ANTIGRAVITY_NOTE);
+        run.say("note", "", if run.terminal {
+            "Antigravity uses the hook at the next prompt.\nNew conversations also get the explanation.\nRun berth sync after creating a T3 profile."
+        } else {
+            ANTIGRAVITY_NOTE
+        });
     }
     run.finish("berth is installed", "the installation is incomplete")
 }
@@ -199,45 +248,40 @@ fn setup(action: &str, args: &[String]) -> ExitCode {
 // @mara implements REQ-DRY-RUN
 // @mara implements REQ-HOOK-SETUP
 pub fn uninstall(args: &[String]) -> ExitCode {
-    let o = match options(args, false) {
+    let o = match options(args, Action::Uninstall) {
         Ok(o) => o,
         Err(code) => return code,
     };
-    let mut run = Run::default();
-    if o.dry_run {
-        out!("berth uninstall --dry-run: the plan; nothing is changed");
-    } else {
-        out!("berth uninstall: the plan");
-    }
+    let mut run = Run::start(&o, "uninstall");
     let mut changes: Vec<FileChange> = Vec::new();
     if o.claude {
         let settings = o.claude_dir.join("settings.json");
         let remove = |old: &str| edit::remove_hook(old, "claude").map(|r| r.map(|r| r.text));
         changes
-            .extend(plan_unhook("claude", &settings, remove, &mut run).inspect(FileChange::show));
+            .extend(plan_unhook("claude", &settings, remove, &mut run).inspect(|c| c.show(&run)));
     } else {
-        skip::<()>("claude", "--no-claude");
+        run.skip::<()>("claude", "--no-claude");
     }
     if o.codex {
         changes.extend(plan_codex_removal(&o, &mut run));
     } else {
-        skip::<()>("codex", "--no-codex");
+        run.skip::<()>("codex", "--no-codex");
     }
     if o.antigravity {
-        for file in antigravity_targets(&o, false, &mut run) {
+        for file in run.targets(&o, false) {
             let change = plan_unhook(
                 "antigravity",
                 &file,
                 edit::remove_antigravity_hook,
                 &mut run,
             );
-            changes.extend(change.inspect(FileChange::show));
+            changes.extend(change.inspect(|c| c.show(&run)));
         }
     } else {
-        skip::<()>("antigravity", "--no-antigravity");
+        run.skip::<()>("antigravity", "--no-antigravity");
     }
     let binary = plan_binary_removal(&o.bin_dir.join("berth"), &mut run);
-    say(
+    run.say(
         "config",
         "keep",
         format!(
@@ -251,7 +295,9 @@ pub fn uninstall(args: &[String]) -> ExitCode {
             "dry run: nothing was changed; some parts could not be removed",
         );
     }
-    out!("applying:");
+    if !run.terminal || !changes.is_empty() || binary.is_some() {
+        run.section("Results", "applying:");
+    }
     for change in changes {
         change.apply(&mut run);
     }
@@ -275,8 +321,8 @@ pub fn uninstall(args: &[String]) -> ExitCode {
     )
 }
 
-fn options(args: &[String], install: bool) -> Result<Options, ExitCode> {
-    match parse(args, install) {
+fn options(args: &[String], action: Action) -> Result<Options, ExitCode> {
+    match parse(args, action) {
         Ok(Parsed::Run(o)) => Ok(o),
         Ok(Parsed::Help) => {
             out!("{USAGE}");
@@ -289,12 +335,13 @@ fn options(args: &[String], install: bool) -> Result<Options, ExitCode> {
     }
 }
 
-fn parse(args: &[String], install: bool) -> Result<Parsed, String> {
+fn parse(args: &[String], action: Action) -> Result<Parsed, String> {
     let (mut dry_run, mut claude, mut codex, mut antigravity) = (false, true, true, true);
     let (mut bin, mut config_dir, mut config, mut claude_dir, mut codex_home) =
         (None, None, None, None, None);
     let (mut gemini_dir, mut t3_dir) = (None, None);
     let mut profiles = Profiles::Ask;
+    let mut format = None;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let (name, inline) = match arg.split_once('=') {
@@ -303,6 +350,16 @@ fn parse(args: &[String], install: bool) -> Result<Parsed, String> {
         };
         let slot: &mut Option<PathBuf> = match name {
             "-h" | "--help" => return Ok(Parsed::Help),
+            "--plain" | "--json" if inline.is_none() => {
+                if name == "--json" && action != Action::Doctor {
+                    return Err("--json is only available for doctor, status and explain".into());
+                }
+                if format.is_some() {
+                    return Err("choose one of --plain or --json".into());
+                }
+                format = Format::flag(name);
+                continue;
+            }
             "--dry-run" | "--no-claude" | "--no-codex" | "--no-antigravity" => {
                 if inline.is_some() {
                     return Err(format!("{name} takes no value"));
@@ -315,7 +372,7 @@ fn parse(args: &[String], install: bool) -> Result<Parsed, String> {
                 }
                 continue;
             }
-            "--agy-profiles" if install => {
+            "--agy-profiles" if action == Action::Setup => {
                 profiles = match inline.or_else(|| it.next().map(String::as_str)) {
                     Some("symlink") => Profiles::Symlink,
                     Some("separate") => Profiles::Separate,
@@ -326,7 +383,7 @@ fn parse(args: &[String], install: bool) -> Result<Parsed, String> {
             }
             "--bin-dir" => &mut bin,
             "--config-dir" => &mut config_dir,
-            "--config" if install => &mut config,
+            "--config" if action == Action::Setup => &mut config,
             "--claude-dir" => &mut claude_dir,
             "--codex-home" => &mut codex_home,
             "--gemini-dir" => &mut gemini_dir,
@@ -362,6 +419,7 @@ fn parse(args: &[String], install: bool) -> Result<Parsed, String> {
     let t3_dir = t3_dir.map_or_else(|| default("T3CODE_HOME", ".t3", "--t3-dir"), Ok)?;
     let abs = |p: PathBuf| std::path::absolute(&p).map_err(|e| format!("{}: {e}", p.display()));
     Ok(Parsed::Run(Options {
+        format: format.unwrap_or_else(Format::auto),
         profiles,
         dry_run,
         bin_dir: abs(bin_dir)?,
@@ -386,36 +444,128 @@ fn env_path(var: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// What the run reported as not done; any entry makes the exit status `INCOMPLETE`.
-#[derive(Default)]
 struct Run {
+    terminal: bool,
+    diff: bool,
     problems: usize,
 }
 
+fn brief(text: &str) -> String {
+    if let Ok(home) = std::env::var("HOME")
+        && home.starts_with('/')
+        && let Some(suffix) = text.strip_prefix(&home)
+        && suffix.starts_with('/')
+    {
+        return format!("~{suffix}");
+    }
+    text.to_owned()
+}
+
+fn display_name(label: &str) -> &str {
+    match label {
+        "claude" => "Claude Code",
+        "codex" => "Codex",
+        "antigravity" => "Antigravity",
+        _ => label,
+    }
+}
+
 impl Run {
+    fn start(o: &Options, action: &str) -> Self {
+        let terminal = o.format == Format::Terminal;
+        let preview = if o.dry_run { " --dry-run" } else { "" };
+        let note = if o.dry_run {
+            "; nothing is changed"
+        } else {
+            ""
+        };
+        let run = Self {
+            terminal,
+            diff: o.dry_run || !terminal,
+            problems: 0,
+        };
+        run.section(
+            &format!("berth {action}{preview}   Plan"),
+            &format!("berth {action}{preview}: the plan{note}"),
+        );
+        run
+    }
+
+    fn section(&self, title: &str, plain: &str) {
+        if self.terminal {
+            out!("\n{}", style(Tone::Bold, title));
+        } else {
+            out!("{plain}");
+        }
+    }
+
+    fn say(&self, label: &str, verb: &str, text: impl std::fmt::Display) {
+        if !self.terminal {
+            out!("{label:<7} {verb:<8} {text}");
+            return;
+        }
+        let tone = match verb {
+            "ok" | "linked" | "trusted" | "wrote" | "removed" => Tone::Good,
+            "pending" | "remove" => Tone::Warn,
+            "skip" | "keep" | "absent" | "none" | "" => Tone::Dim,
+            _ => Tone::Accent,
+        };
+        let label = display_name(label);
+        let value = text.to_string();
+        let mut lines = value.lines();
+        let first = clean(brief(lines.next().unwrap_or_default()));
+        if label == "check" && verb == "ok" {
+            out!("  {} {first}", style(Tone::Good, "✓"));
+        } else if label == "note" {
+            out!("  {first}");
+        } else {
+            out!(
+                "  {label:<12} {}  {first}",
+                style(tone, format_args!("{verb:<9}"))
+            );
+        }
+        for line in lines {
+            out!("    {}", clean(line));
+        }
+    }
+
+    fn skip<T>(&self, label: &str, why: &str) -> Option<T> {
+        self.say(label, "skip", why);
+        None
+    }
+
+    fn targets(&mut self, o: &Options, install: bool) -> Vec<PathBuf> {
+        antigravity_targets(o, install, |verb, text| {
+            if verb == "error" {
+                self.problem("antigravity", text);
+            } else {
+                self.say("antigravity", verb, text);
+            }
+        })
+    }
+
     fn problem(&mut self, label: &str, text: String) {
-        err!("berth: {label}: {text}");
+        if self.terminal && std::io::stderr().is_terminal() {
+            err!("berth: {}: {}", style(Tone::Bad, label), clean(text));
+        } else {
+            err!("berth: {label}: {text}");
+        }
         self.problems += 1;
     }
 
     fn finish(self, success: &str, failure: &str) -> ExitCode {
         if self.problems == 0 {
-            out!("{success}");
+            if self.terminal {
+                out!("\n{}", style(Tone::Good, format_args!("✓ {success}")));
+            } else {
+                out!("{success}");
+            }
             ExitCode::SUCCESS
         } else {
             err!("berth: {failure} (see the messages above)");
             ExitCode::from(INCOMPLETE)
         }
     }
-}
-
-fn say(label: &str, verb: &str, text: impl std::fmt::Display) {
-    out!("{label:<7} {verb:<8} {text}");
-}
-
-fn skip<T>(label: &str, why: &str) -> Option<T> {
-    say(label, "skip", why);
-    None
 }
 
 /// One file a run creates, changes or removes, with the content the plan was made from.
@@ -465,8 +615,12 @@ impl FileChange {
         }
     }
 
-    fn show(&self) {
-        let mut note = self.note.clone();
+    fn show(&self, run: &Run) {
+        let mut note = if run.terminal && !self.text && !self.repair_mode {
+            String::new()
+        } else {
+            self.note.clone()
+        };
         if self.text && self.old.is_some() && self.changes() {
             note.push_str(if note.is_empty() { "" } else { "; " });
             note.push_str("a backup is written first");
@@ -476,12 +630,12 @@ impl FileChange {
         } else {
             format!(" ({note})")
         };
-        say(
+        run.say(
             self.label,
             self.verb(),
             format!("{}{note}", self.path.display()),
         );
-        if self.text && self.changes() {
+        if run.diff && self.text && self.changes() {
             let name = self.path.display().to_string();
             let text = |b: &Option<Vec<u8>>| {
                 String::from_utf8_lossy(b.as_deref().unwrap_or(&[])).into_owned()
@@ -497,7 +651,19 @@ impl FileChange {
                 "/dev/null"
             };
             let diff = diff::unified(&text(&self.old), &text(&self.new), from, to);
-            let _ = std::io::stdout().write_all(diff.as_bytes());
+            if run.terminal {
+                for line in diff.lines() {
+                    let tone = match line.as_bytes().first() {
+                        Some(b'+') => Tone::Good,
+                        Some(b'-') => Tone::Bad,
+                        Some(b'@') => Tone::Accent,
+                        _ => Tone::Dim,
+                    };
+                    out!("    {}", style(tone, line));
+                }
+            } else {
+                let _ = std::io::stdout().write_all(diff.as_bytes());
+            }
         }
     }
 
@@ -509,14 +675,14 @@ impl FileChange {
         match self.write() {
             Ok(backup) => {
                 if let Some(b) = backup {
-                    say(self.label, "backup", b.display());
+                    run.say(self.label, "backup", b.display());
                 }
                 let done = if self.new.is_some() {
                     "wrote"
                 } else {
                     "removed"
                 };
-                say(self.label, done, self.path.display());
+                run.say(self.label, done, self.path.display());
                 true
             }
             Err(e) => {
@@ -701,7 +867,7 @@ fn plan_binary(bin: &Path, run: &mut Run) -> Option<FileChange> {
     } else {
         format!("copy of {}", exe.display())
     };
-    change.show();
+    change.show(run);
     Some(change)
 }
 
@@ -710,11 +876,11 @@ fn plan_binary_removal(bin: &Path, run: &mut Run) -> Option<FileChange> {
         Ok(Some(old)) if looks_like_berth(&old) => {
             let mut change = FileChange::new("binary", bin.into(), Some(old), None, 0o755);
             change.text = false;
-            change.show();
+            change.show(run);
             Some(change)
         }
         Ok(Some(_)) => {
-            say(
+            run.say(
                 "binary",
                 "keep",
                 format!("{} (not berth; left alone)", bin.display()),
@@ -722,7 +888,7 @@ fn plan_binary_removal(bin: &Path, run: &mut Run) -> Option<FileChange> {
             None
         }
         Ok(None) => {
-            say("binary", "absent", bin.display());
+            run.say("binary", "absent", bin.display());
             None
         }
         Err(e) => {
@@ -732,50 +898,26 @@ fn plan_binary_removal(bin: &Path, run: &mut Run) -> Option<FileChange> {
     }
 }
 
-fn prompt(question: &str, choices: &[&str]) -> Option<usize> {
-    let mut stderr = std::io::stderr();
-    let stdin = std::io::stdin();
-    if !stdin.is_terminal() || !stderr.is_terminal() {
-        return None;
-    }
-    loop {
-        write!(stderr, "berth: {question} [{}] ", choices.join("/")).ok()?;
-        stderr.flush().ok()?;
-        let mut answer = String::new();
-        if stdin.read_line(&mut answer).ok()? == 0 {
-            return None;
-        }
-        let answer = answer.trim().to_ascii_lowercase();
-        if answer.is_empty() {
-            return Some(0);
-        }
-        if let Some(i) = choices.iter().position(|choice| {
-            choice.eq_ignore_ascii_case(&answer)
-                || (answer.len() == 1 && choice.to_ascii_lowercase().starts_with(&answer))
-        }) {
-            return Some(i);
-        }
-    }
-}
-
-fn plan_config(o: &Options, run: &mut Run) -> Option<FileChange> {
+fn plan_config(o: &Options, run: &mut Run) -> Result<Option<FileChange>, ExitCode> {
     let path = real_path(&o.config_file);
     let invalid = |text: &str| {
         toml::from_str::<config::Config>(text)
             .err()
             .map(|e| e.message().to_string())
     };
-    match read_text(&path) {
+    Ok(match read_text(&path) {
         Err(e) => {
             run.problem("config", format!("{}: {e}", path.display()));
             None
         }
         Ok(Some(text)) => {
-            let mut note = "exists; install never overwrites it".to_string();
-            if o.config.is_some() {
-                note.push_str("; --config is not copied");
-            }
-            say("config", "keep", format!("{} ({note})", path.display()));
+            let note = match (run.terminal, o.config.is_some()) {
+                (true, false) => "",
+                (true, true) => " (--config ignored)",
+                (false, false) => " (exists; install never overwrites it)",
+                (false, true) => " (exists; install never overwrites it; --config is not copied)",
+            };
+            run.say("config", "keep", format!("{}{note}", path.display()));
             if let Some(e) = invalid(&text) {
                 run.problem(
                     "config",
@@ -789,34 +931,37 @@ fn plan_config(o: &Options, run: &mut Run) -> Option<FileChange> {
         }
         Ok(None) => {
             let Some(src) = &o.config else {
-                if o.dry_run || std::io::stdin().is_terminal() {
+                if o.dry_run || o.interactive() {
                     let text = crate::sizing::suggest();
-                    say("config", "suggest", format!("{}\n{text}", path.display()));
+                    run.say("config", "suggest", format!("{}\n{text}", path.display()));
                     if !o.dry_run
-                        && prompt("Save these suggested settings?", &["Yes", "no"]) == Some(0)
+                        && menu::choose(
+                            "Save these suggested settings?",
+                            &[("Yes, save settings", true), ("No, use defaults", false)],
+                        )?
                     {
                         let change =
                             FileChange::new("config", path, None, Some(text.into_bytes()), 0o644);
-                        change.show();
-                        return Some(change);
+                        change.show(run);
+                        return Ok(Some(change));
                     }
                 }
-                say(
+                run.say(
                     "config",
                     "none",
                     format!("{} (no file, using defaults)", path.display()),
                 );
-                return None;
+                return Ok(None);
             };
             let text = match read_text(src) {
                 Ok(Some(text)) => text,
                 Ok(None) => {
                     run.problem("config", format!("{}: no such file", src.display()));
-                    return None;
+                    return Ok(None);
                 }
                 Err(e) => {
                     run.problem("config", format!("{}: {e}", src.display()));
-                    return None;
+                    return Ok(None);
                 }
             };
             if let Some(e) = invalid(&text) {
@@ -824,14 +969,14 @@ fn plan_config(o: &Options, run: &mut Run) -> Option<FileChange> {
                     "config",
                     format!("{} is not a valid berth configuration: {e}", src.display()),
                 );
-                return None;
+                return Ok(None);
             }
             let mut change = FileChange::new("config", path, None, Some(text.into_bytes()), 0o644);
             change.note = format!("from {}", src.display());
-            change.show();
+            change.show(run);
             Some(change)
         }
-    }
+    })
 }
 
 /// The hook command a harness runs: the installed berth by its absolute path, so that the hook
@@ -891,7 +1036,7 @@ fn plan_unhook(
     let old = match read_text(&path) {
         Ok(Some(old)) => old,
         Ok(None) => {
-            say(label, "absent", path.display());
+            run.say(label, "absent", path.display());
             return None;
         }
         Err(e) => {
@@ -908,7 +1053,7 @@ fn plan_unhook(
             0o600,
         )),
         Ok(None) => {
-            say(
+            run.say(
                 label,
                 "keep",
                 format!("{} (no berth hook in it)", path.display()),
@@ -961,8 +1106,8 @@ fn plan_codex(o: &Options, bin: &Path, scratch: &Scratch, run: &mut Run) -> Opti
             return None;
         }
     };
-    hooks.show();
-    config.show();
+    hooks.show(run);
+    config.show(run);
     Some(CodexPlan {
         hooks,
         config,
@@ -1086,14 +1231,14 @@ fn apply_codex(plan: CodexPlan, o: &Options, scratch: &Scratch, run: &mut Run) -
     let config = if trust == plan.trust {
         plan.config
     } else {
-        say(
+        run.say(
             "codex",
             "note",
             "Codex reports another key or hash than planned; using Codex's",
         );
         match trust_change(o, &trust) {
             Ok(config) => {
-                config.show();
+                config.show(run);
                 config
             }
             Err(e) => {
@@ -1115,7 +1260,7 @@ fn apply_codex(plan: CodexPlan, o: &Options, scratch: &Scratch, run: &mut Run) -
     let mut ok = !confirmed.is_empty();
     for h in &confirmed {
         if h.trust == "trusted" && h.enabled {
-            say(
+            run.say(
                 "codex",
                 "trusted",
                 format!("{} (Codex: trustStatus trusted)", h.key),
@@ -1148,7 +1293,7 @@ fn plan_codex_removal(o: &Options, run: &mut Run) -> Vec<FileChange> {
     let Some(change) = plan_unhook("codex", &file, remove, run) else {
         return Vec::new();
     };
-    change.show();
+    change.show(run);
     let mut changes = vec![change];
     let path = real_path(&o.codex_home.join("config.toml"));
     match read_text(&path) {
@@ -1163,7 +1308,7 @@ fn plan_codex_removal(o: &Options, run: &mut Run) -> Vec<FileChange> {
                         Some(new.into_bytes()),
                         0o600,
                     );
-                    change.show();
+                    change.show(run);
                     changes.push(change);
                 }
                 Err(e) => run.problem(
@@ -1186,15 +1331,18 @@ fn plan_codex_removal(o: &Options, run: &mut Run) -> Vec<FileChange> {
 /// it with `--gemini-dir <profile>`. T3 Code makes a new profile when its provider settings
 /// change, so the profiles are looked up on every run. A missing main directory is created
 /// only when a profile needs a link to it.
-fn antigravity_targets(o: &Options, install: bool, run: &mut Run) -> Vec<PathBuf> {
+fn antigravity_targets(
+    o: &Options,
+    install: bool,
+    mut report: impl FnMut(&str, String),
+) -> Vec<PathBuf> {
     let mut files = Vec::new();
     if !install || o.gemini_dir.is_dir() {
         files.push(o.gemini_dir.join("config").join("hooks.json"));
     }
     let profiles = o.t3_dir.join("userdata/providers/antigravity");
-    let none = || {
-        say(
-            "antigravity",
+    let mut none = || {
+        report(
             "none",
             format!("{} (no T3 Code profile)", profiles.display()),
         )
@@ -1214,11 +1362,10 @@ fn antigravity_targets(o: &Options, install: bool, run: &mut Run) -> Vec<PathBuf
             files.extend(found);
         }
         Err(e) if e.kind() == ErrorKind::NotFound => none(),
-        Err(e) => run.problem("antigravity", format!("{}: {e}", profiles.display())),
+        Err(e) => report("error", format!("{}: {e}", profiles.display())),
     }
     if files.is_empty() {
-        say(
-            "antigravity",
+        report(
             "skip",
             format!("{} (no such directory)", o.gemini_dir.display()),
         );
@@ -1255,7 +1402,7 @@ fn checks(o: &Options, bin: &Path, harnesses: &[&str], scratch: &Scratch, run: &
         Ok(out)
             if out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == expected =>
         {
-            say(
+            run.say(
                 "check",
                 "ok",
                 format!("{} --version: {expected}", bin.display()),
@@ -1272,30 +1419,41 @@ fn checks(o: &Options, bin: &Path, harnesses: &[&str], scratch: &Scratch, run: &
         Err(e) => run.problem("check", format!("{} does not run: {e}", bin.display())),
     }
     match check_path(bin) {
-        Ok(()) => say("check", "ok", format!("{} is on PATH", o.bin_dir.display())),
+        Ok(warning) => {
+            if let Some(message) = warning {
+                err!("berth: warning: {message}");
+            }
+            run.say("check", "ok", format!("{} is on PATH", o.bin_dir.display()));
+        }
         Err(e) => err!("berth: warning: {e}"),
     }
     for harness in harnesses {
         match check_hook(bin, harness, scratch) {
-            Ok(result) => say("check", "ok", format!("berth hook {harness}: {result}")),
+            Ok(_) if run.terminal => {
+                let check = if *harness == "antigravity" {
+                    "command rewrite and session start"
+                } else {
+                    "command rewrite"
+                };
+                run.say(
+                    "check",
+                    "ok",
+                    format!("{} · {check}", display_name(harness)),
+                );
+            }
+            Ok(result) => run.say("check", "ok", format!("berth hook {harness}: {result}")),
             Err(e) => run.problem("check", format!("berth hook {harness}: {e}")),
         }
     }
 }
 
-fn check_path(bin: &Path) -> Result<(), String> {
+fn check_path(bin: &Path) -> Result<Option<String>, String> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let mut first = None;
     for candidate in std::env::split_paths(&path).map(|d| d.join("berth")) {
         if same_file(&candidate.to_string_lossy(), bin) {
             // npm exec prepends its temporary launcher to PATH for this process only.
-            if let Some(p) = first {
-                err!(
-                    "berth: warning: PATH selects {p} but hooks use {}",
-                    bin.display()
-                );
-            }
-            return Ok(());
+            return Ok(first.map(|p| format!("PATH selects {p} but hooks use {}", bin.display())));
         }
         if first.is_none()
             && !candidate.ends_with("node_modules/.bin/berth")
@@ -1487,7 +1645,7 @@ mod tests {
                 "--no-antigravity",
                 "--dry-run",
             ]),
-            true,
+            Action::Setup,
         ) else {
             panic!("parse failed");
         };
@@ -1496,10 +1654,13 @@ mod tests {
         assert_eq!(o.gemini_dir, Path::new("/g"));
         assert_eq!(o.t3_dir, Path::new("/t"));
         assert!(o.dry_run && o.claude && !o.codex && !o.antigravity);
-        assert!(parse(&args(&["--config", "x"]), false).is_err());
-        assert!(parse(&args(&["--bin-dir"]), true).is_err());
-        assert!(parse(&args(&["--dry-run=1"]), true).is_err());
-        assert!(parse(&args(&["cargo"]), true).is_err());
-        assert!(matches!(parse(&args(&["--help"]), true), Ok(Parsed::Help)));
+        assert!(parse(&args(&["--config", "x"]), Action::Uninstall).is_err());
+        assert!(parse(&args(&["--bin-dir"]), Action::Setup).is_err());
+        assert!(parse(&args(&["--dry-run=1"]), Action::Setup).is_err());
+        assert!(parse(&args(&["cargo"]), Action::Setup).is_err());
+        assert!(matches!(
+            parse(&args(&["--help"]), Action::Setup),
+            Ok(Parsed::Help)
+        ));
     }
 }

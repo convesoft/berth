@@ -27,6 +27,9 @@
 
 use crate::config::{self, Config};
 use crate::run::{note, one_line};
+use crate::ui::{Format, Tone, clean, style};
+use serde::Serialize;
+use serde_json::json;
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -355,7 +358,8 @@ pub fn holder() -> Option<Holder> {
 }
 
 /// `berth status`: reads the queue without taking any lock that could block.
-pub fn status() -> ExitCode {
+// @mara implements REQ-CLI-OUTPUT
+pub fn status(format: Format) -> ExitCode {
     let slots = match config::load() {
         Ok(cfg) => cfg.slots,
         Err(e) => {
@@ -367,7 +371,12 @@ pub fn status() -> ExitCode {
         }
     };
     let Some(runtime) = config::runtime_dir() else {
-        println!("no runtime directory: neither BERTH_RUNTIME_DIR nor XDG_RUNTIME_DIR is set");
+        let error = "no runtime directory: neither BERTH_RUNTIME_DIR nor XDG_RUNTIME_DIR is set";
+        if format == Format::Json {
+            println!("{}", json!({"error": error}));
+        } else {
+            println!("{error}");
+        }
         return ExitCode::SUCCESS;
     };
     let dir = runtime.join("slots");
@@ -375,82 +384,203 @@ pub fn status() -> ExitCode {
         Ok((entries, _)) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
         Err(e) => {
-            note(&format!("cannot read {}: {e}", dir.display()));
+            let error = format!("cannot read {}: {e}", dir.display());
+            note(&error);
+            if format == Format::Json {
+                println!("{}", json!({"error": error}));
+            }
             return ExitCode::FAILURE;
         }
     };
-    print!("{}", render(&entries, slots, SystemTime::now()));
+    let report = Status::new(&entries, slots, SystemTime::now());
+    match format {
+        Format::Plain => print!("{}", report.plain()),
+        Format::Terminal => print!("{}", report.terminal()),
+        Format::Json => println!("{}", json!(report)),
+    }
     ExitCode::SUCCESS
 }
 
-fn render(entries: &[Entry], slots: u32, now: SystemTime) -> String {
-    let running: Vec<&Entry> = entries
-        .iter()
-        .filter(|e| e.state != State::Waiting)
-        .collect();
-    let waiting = queue(entries);
-    let mut out = String::new();
-    if let Some(x) = running.iter().find(|e| e.exclusive) {
-        let _ = writeln!(
-            out,
-            "slots: {slots}, all held by the exclusive command of pid {}",
-            x.pid
-        );
-    } else {
-        let used = running.iter().filter(|e| e.state == State::Running).count();
-        let _ = writeln!(out, "slots: {used} of {slots} in use");
-    }
-    let exclusive_waiting = waiting.iter().filter(|e| e.exclusive).count();
-    if exclusive_waiting > 0 {
-        let _ = writeln!(
-            out,
-            "exclusive: {exclusive_waiting} waiting; no new shared command starts until it has run"
-        );
-    }
-    let line = |out: &mut String, prefix: String, e: &Entry| {
-        let kind = match (e.state, e.exclusive) {
-            (State::Overtime, _) => "no slot",
-            (_, true) => "exclusive",
-            (_, false) => "shared",
-        };
-        let age = e
-            .since
-            .and_then(|since| now.duration_since(since).ok())
-            .map(duration)
-            .unwrap_or_default();
-        let _ = writeln!(
-            out,
-            "  {prefix}pid {:<8} {age:>7}  {kind:<9}  {}",
-            e.pid, e.command
-        );
-    };
-    let _ = writeln!(
-        out,
-        "running:{}",
-        if running.is_empty() { " none" } else { "" }
-    );
-    for e in &running {
-        line(&mut out, String::new(), e);
-    }
-    let _ = writeln!(
-        out,
-        "queue:{}",
-        if waiting.is_empty() { " empty" } else { "" }
-    );
-    for (i, e) in waiting.iter().enumerate() {
-        line(&mut out, format!("{:>2}. ", i + 1), e);
-    }
-    if running.iter().any(|e| e.state == State::Overtime) {
-        let _ = writeln!(
-            out,
-            "(\"no slot\": waited wait_shared_secs and runs without a slot)"
-        );
-    }
-    out
+#[derive(Serialize)]
+struct Status<'a> {
+    slots: u32,
+    used: usize,
+    running: Vec<Job<'a>>,
+    queue: Vec<Job<'a>>,
 }
 
-fn duration(d: Duration) -> String {
-    let s = d.as_secs();
+#[derive(Serialize)]
+struct Job<'a> {
+    pid: u32,
+    seconds: Option<u64>,
+    mode: Mode,
+    command: &'a str,
+}
+
+#[derive(PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Mode {
+    Shared,
+    Exclusive,
+    Overtime,
+}
+
+impl Job<'_> {
+    fn kind(&self) -> &'static str {
+        match self.mode {
+            Mode::Shared => "shared",
+            Mode::Exclusive => "exclusive",
+            Mode::Overtime => "no slot",
+        }
+    }
+
+    fn age(&self) -> String {
+        self.seconds.map(duration).unwrap_or_default()
+    }
+}
+
+impl<'a> Status<'a> {
+    fn new(entries: &'a [Entry], slots: u32, now: SystemTime) -> Self {
+        let job = |e: &'a Entry| Job {
+            pid: e.pid,
+            seconds: e
+                .since
+                .and_then(|since| now.duration_since(since).ok())
+                .map(|d| d.as_secs()),
+            mode: match (e.state, e.exclusive) {
+                (State::Overtime, _) => Mode::Overtime,
+                (_, true) => Mode::Exclusive,
+                (_, false) => Mode::Shared,
+            },
+            command: &e.command,
+        };
+        let running: Vec<_> = entries
+            .iter()
+            .filter(|e| e.state != State::Waiting)
+            .map(job)
+            .collect();
+        let used = if running.iter().any(|e| e.mode == Mode::Exclusive) {
+            slots as usize
+        } else {
+            running.iter().filter(|e| e.mode == Mode::Shared).count()
+        };
+        Self {
+            slots,
+            used,
+            running,
+            queue: queue(entries).into_iter().map(job).collect(),
+        }
+    }
+
+    fn plain(&self) -> String {
+        let mut out = String::new();
+        if let Some(x) = self.running.iter().find(|e| e.mode == Mode::Exclusive) {
+            let _ = writeln!(
+                out,
+                "slots: {}, all held by the exclusive command of pid {}",
+                self.slots, x.pid
+            );
+        } else {
+            let _ = writeln!(out, "slots: {} of {} in use", self.used, self.slots);
+        }
+        let exclusive_waiting = self
+            .queue
+            .iter()
+            .filter(|e| e.mode == Mode::Exclusive)
+            .count();
+        if exclusive_waiting > 0 {
+            let _ = writeln!(
+                out,
+                "exclusive: {exclusive_waiting} waiting; no new shared command starts until it has run"
+            );
+        }
+        let line = |out: &mut String, prefix: String, e: &Job| {
+            let _ = writeln!(
+                out,
+                "  {prefix}pid {:<8} {:>7}  {:<9}  {}",
+                e.pid,
+                e.age(),
+                e.kind(),
+                e.command
+            );
+        };
+        let _ = writeln!(
+            out,
+            "running:{}",
+            if self.running.is_empty() { " none" } else { "" }
+        );
+        for e in &self.running {
+            line(&mut out, String::new(), e);
+        }
+        let _ = writeln!(
+            out,
+            "queue:{}",
+            if self.queue.is_empty() { " empty" } else { "" }
+        );
+        for (i, e) in self.queue.iter().enumerate() {
+            line(&mut out, format!("{:>2}. ", i + 1), e);
+        }
+        if self.running.iter().any(|e| e.mode == Mode::Overtime) {
+            let _ = writeln!(
+                out,
+                r#"("no slot": waited wait_shared_secs and runs without a slot)"#
+            );
+        }
+        out
+    }
+
+    fn terminal(&self) -> String {
+        let mut out = format!(
+            "{} · {} waiting\n",
+            style(
+                Tone::Bold,
+                format_args!("{} of {} slots in use", self.used, self.slots)
+            ),
+            self.queue.len()
+        );
+        let line = |out: &mut String, position: String, job: &Job| {
+            let pid = style(
+                Tone::Dim,
+                format_args!("PID {:<7} {:>7}", job.pid, job.age()),
+            );
+            let kind = format!("{:<9}", job.kind());
+            let kind = if job.mode == Mode::Shared {
+                kind
+            } else {
+                style(Tone::Warn, kind)
+            };
+            let _ = writeln!(out, "{position:>4}{pid}  {kind}  {}", clean(job.command));
+        };
+        if !self.running.is_empty() {
+            let _ = writeln!(out, "\n{}", style(Tone::Good, "Running"));
+            for job in &self.running {
+                line(&mut out, String::new(), job);
+            }
+        }
+        if !self.queue.is_empty() {
+            let _ = writeln!(out, "\n{}", style(Tone::Warn, "Queue"));
+            for (i, job) in self.queue.iter().enumerate() {
+                line(&mut out, format!("{}. ", i + 1), job);
+            }
+        }
+        if let Some(job) = self.queue.first().filter(|j| j.mode == Mode::Exclusive) {
+            let _ = writeln!(
+                out,
+                "\nPID {} needs all slots. New shared commands wait.",
+                job.pid
+            );
+        }
+        if self.running.iter().any(|e| e.mode == Mode::Overtime) {
+            let _ = writeln!(
+                out,
+                "\nJobs marked \"no slot\" exceeded the shared wait limit."
+            );
+        }
+        out
+    }
+}
+
+fn duration(s: u64) -> String {
     match s {
         0..60 => format!("{s}s"),
         60..3600 => format!("{}m{:02}s", s / 60, s % 60),
@@ -769,9 +899,9 @@ mod tests {
 
     #[test]
     fn durations_read_well() {
-        assert_eq!(duration(Duration::from_secs(5)), "5s");
-        assert_eq!(duration(Duration::from_secs(125)), "2m05s");
-        assert_eq!(duration(Duration::from_secs(3720)), "1h02m");
+        assert_eq!(duration(5), "5s");
+        assert_eq!(duration(125), "2m05s");
+        assert_eq!(duration(3720), "1h02m");
     }
 
     #[test]
@@ -784,7 +914,7 @@ mod tests {
             entry(4, W, true),
         ];
         q[0].since = Some(now - Duration::from_secs(65));
-        let text = render(&q, 4, now);
+        let text = Status::new(&q, 4, now).plain();
         assert!(text.starts_with("slots: 1 of 4 in use\n"), "{text}");
         assert!(text.contains("exclusive: 1 waiting"), "{text}");
         assert!(
@@ -795,7 +925,7 @@ mod tests {
         let first = text.find(" 1. pid 104").expect(&text);
         let second = text.find(" 2. pid 103").expect(&text);
         assert!(first < second);
-        let idle = render(&[], 4, now);
+        let idle = Status::new(&[], 4, now).plain();
         assert_eq!(idle, "slots: 0 of 4 in use\nrunning: none\nqueue: empty\n");
     }
 }

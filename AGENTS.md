@@ -49,6 +49,7 @@ when the interface changes. Read [RELEASE.md](RELEASE.md) for packaging and publ
 
 ## Verification and delivery
 
+- Use [.agents/skills/verify-berth/SKILL.md](.agents/skills/verify-berth/SKILL.md) for CLI and hook checks.
 - Run `mara schema validate`, `mara project validate`, and `zban check`. Use
   `mara query view enforcement-map` to review coverage.
 - Keep unit tests beside the code and process-level tests in `tests/`. Run `cargo fmt --check`,

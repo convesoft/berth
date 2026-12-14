@@ -1401,47 +1401,130 @@ fn doctor_validates_codex_trust_in_a_scratch_home() {
     );
 }
 
-#[test]
-fn interactive_setup_accepts_sizing_and_offers_a_decision_per_profile() {
-    use std::io::Write;
+/// Drive the real terminal after each prompt appears. Keep the slave open to check
+/// that the caller gets its own echo, signal and line settings back.
+fn terminal(command: &mut Command, keys: &[(&str, &[u8])], expected: i32) -> String {
+    drive_terminal(command, keys, expected, None)
+}
+
+fn drive_terminal(
+    command: &mut Command,
+    keys: &[(&str, &[u8])],
+    expected: i32,
+    signal_at_last_prompt: Option<i32>,
+) -> String {
+    use std::io::{Read, Write};
     use std::os::fd::FromRawFd;
     use std::ptr::null_mut;
+    use std::time::{Duration, Instant};
 
-    let f = Fixture::new();
-    let shared = format!("{}/config/hooks.json", f.profile("a"));
-    let separate = format!("{}/config/hooks.json", f.profile("b"));
-    let updated = format!("{}/config/hooks.json", f.profile("c"));
-    let skipped = format!("{}/config/hooks.json", f.profile("d"));
-    f.write(&updated, "{\"existing\":{}}\n");
-    f.write(&skipped, "{\"existing\":{}}\n");
-
-    // The prompts must not accept answers from a pipe. Give both stdin and stderr a real tty.
     let (mut master, mut slave) = (-1, -1);
     // SAFETY: openpty writes two distinct file descriptors on success. Each is owned once.
-    let (mut input, terminal) = unsafe {
+    let (mut input, tty) = unsafe {
         assert_eq!(
             libc::openpty(&mut master, &mut slave, null_mut(), null_mut(), null_mut()),
             0
         );
         (fs::File::from_raw_fd(master), fs::File::from_raw_fd(slave))
     };
-    // Default to the suggested hardware settings, link, create, update and skip, then EOF.
-    input.write_all(b"\n\nc\nu\n\n\x04").unwrap();
-    let dry = f
-        .command(&["sync", "--dry-run", "--no-codex"])
-        .stdin(terminal.try_clone().unwrap())
-        .stderr(terminal.try_clone().unwrap())
-        .output()
+    let flags = || {
+        let mut mode = std::mem::MaybeUninit::uninit();
+        // SAFETY: tty stays open, and tcgetattr initializes mode on success.
+        unsafe {
+            assert_eq!(libc::tcgetattr(slave, mode.as_mut_ptr()), 0);
+            mode.assume_init().c_lflag
+        }
+    };
+    let original = flags();
+    let mut child = command
+        .stdin(tty.try_clone().unwrap())
+        .stdout(tty.try_clone().unwrap())
+        .stderr(tty.try_clone().unwrap())
+        .spawn()
         .unwrap();
-    assert_ok(&dry);
-    assert_eq!(stdout(&dry).matches("pending").count(), 4);
-    let out = f
-        .command(&["install", "--no-codex"])
-        .stdin(terminal.try_clone().unwrap())
-        .stderr(terminal)
-        .output()
-        .unwrap();
-    assert_ok(&out);
+    let mut log = Vec::new();
+    let mut actions = keys.iter().peekable();
+    let mut start = 0;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("terminal timed out: {}", String::from_utf8_lossy(&log));
+        }
+        let mut fd = libc::pollfd {
+            fd: master,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: fd holds one open master descriptor.
+        if unsafe { libc::poll(&mut fd, 1, 25) } > 0 {
+            let mut buf = [0; 4096];
+            let n = input.read(&mut buf).unwrap();
+            log.extend_from_slice(&buf[..n]);
+            if let Some((prompt, reply)) = actions.peek()
+                && String::from_utf8_lossy(&log[start..]).contains(prompt)
+            {
+                if let Some(signal) = signal_at_last_prompt.filter(|_| reply.is_empty()) {
+                    // SAFETY: this is our unreaped child, waiting for input on the PTY.
+                    assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
+                } else {
+                    input.write_all(reply).unwrap();
+                }
+                start = log.len();
+                actions.next();
+            }
+        } else if child.try_wait().unwrap().is_some() {
+            break;
+        }
+    }
+    let status = child.wait().unwrap();
+    let log = String::from_utf8(log).unwrap();
+    assert_eq!(flags(), original, "{log}");
+    assert_eq!(status.code(), Some(expected), "{log}");
+    assert!(actions.next().is_none(), "{log}");
+    log
+}
+
+// @mara verifies REQ-SETUP-MENU
+#[test]
+fn interactive_setup_accepts_sizing_and_offers_a_decision_per_profile() {
+    let f = Fixture::new();
+    let shared = format!("{}/config/hooks.json", f.profile("a"));
+    let separate = format!("{}/config/hooks.json", f.profile("b"));
+    let updated = format!("{}/config/hooks.json", f.profile("c"));
+    let skipped = format!("{}/config/hooks.json", f.profile("d"));
+    let broken = f.path(&format!("{}/config/hooks.json", f.profile("e")));
+    let repaired = f.path(&format!("{}/config/hooks.json", f.profile("f")));
+    for link in [&broken, &repaired] {
+        std::os::unix::fs::symlink("missing.json", link).unwrap();
+    }
+    f.write(&updated, "{\"existing\":{}}\n");
+    f.write(&skipped, "{\"existing\":{}}\n");
+
+    let mut install = f.command(&["install", "--no-codex"]);
+    install
+        .env("TERM", "xterm")
+        .env("NO_COLOR", "1")
+        .env("HOME", &f.root);
+    let log = terminal(
+        &mut install,
+        &[
+            ("❯ Yes, save settings", b"\r"),
+            ("❯ Link to main hooks", b"\r"),
+            ("❯ Link to main hooks", b"\x1b[B"),
+            ("❯ Create separate file", b"\r"),
+            ("❯ Skip", b"\x1b[A"),
+            ("❯ Update hooks", b"\r"),
+            ("❯ Skip", b"\r"),
+            ("❯ Skip", b"\r"),
+            ("❯ Skip", b"\x1b[B"),
+            ("❯ Repair link", b"\r"),
+        ],
+        0,
+    );
+    assert!(!log.contains("\x1b[0m"), "{log}");
+    assert!(log.contains("both ways"), "{log}");
     let sizing = f
         .read("config/berth/config.toml")
         .parse::<toml::Table>()
@@ -1456,6 +1539,108 @@ fn interactive_setup_accepts_sizing_and_offers_a_decision_per_profile() {
     assert_eq!(f.json(&updated)["berth"], berth_agy_entry(&f));
     assert_eq!(f.json(&updated)["existing"], serde_json::json!({}));
     assert_eq!(f.read(&skipped), "{\"existing\":{}}\n");
+    assert_eq!(fs::read_link(broken).unwrap(), Path::new("missing.json"));
+    assert_eq!(
+        fs::read_link(repaired).unwrap(),
+        f.path("gemini/config/hooks.json")
+    );
+}
+
+// @mara verifies REQ-SETUP-MENU
+#[test]
+fn cancelling_a_later_choice_discards_the_whole_plan() {
+    let f = Fixture::new();
+    f.profile("new");
+    let before = f.snapshot();
+    for (key, signal) in [
+        (b"\x1b".as_slice(), None),
+        (b"\x1b\r", None),
+        (b"\x03", None),
+        (b"", Some(libc::SIGTERM)),
+        (b"", Some(libc::SIGINT)),
+    ] {
+        let mut sync = f.command(&["sync", "--no-codex"]);
+        sync.env("TERM", "xterm")
+            .env_remove("NO_COLOR")
+            .env("HOME", &f.root);
+        let log = drive_terminal(
+            &mut sync,
+            &[
+                ("❯ Yes, save settings", b"\r"),
+                ("❯ Link to main hooks", key),
+            ],
+            130,
+            signal,
+        );
+        assert!(log.contains("cancelled"), "{log}");
+        assert_eq!(f.snapshot(), before);
+    }
+}
+
+// @mara verifies REQ-DRY-RUN
+// @mara verifies REQ-SETUP-MENU
+#[test]
+fn previews_and_plain_setup_never_ask_for_input_on_a_terminal() {
+    let f = Fixture::new();
+    f.profile("new");
+    let before = f.snapshot();
+    let mut dry = f.command(&["sync", "--dry-run", "--no-codex"]);
+    dry.env("TERM", "xterm").env("HOME", &f.root);
+    let log = terminal(&mut dry, &[], 0);
+    assert!(log.contains("pending") && log.contains("@@"), "{log}");
+    assert_eq!(f.snapshot(), before);
+    let mut plain = f.command(&["sync", "--plain", "--no-codex", "--agy-profiles=skip"]);
+    plain.env("TERM", "xterm").env("HOME", &f.root);
+    let log = terminal(&mut plain, &[], 0);
+    assert!(!log.contains('\x1b'), "{log}");
+    assert!(!f.path("config/berth/config.toml").exists());
+    assert!(f.path("bin/berth").exists());
+}
+
+// @mara verifies REQ-CLI-OUTPUT
+#[test]
+fn terminal_output_uses_the_palette_only_for_human_reports() {
+    let f = Fixture::new();
+    for args in [
+        &["--help"][..],
+        &["status"],
+        &["explain", "cargo", "bench"],
+        &["doctor", "--no-codex"],
+    ] {
+        let run = |no_color, term: &str, format: Option<&str>| {
+            let mut cmd = Command::new(BERTH);
+            cmd.arg(args[0])
+                .args(format)
+                .args(&args[1..])
+                .env_clear()
+                .env("TERM", term)
+                .env("HOME", &f.root)
+                .env("BERTH_CONFIG", f.path("config/berth/config.toml"))
+                .env("BERTH_RUNTIME_DIR", f.path("runtime"))
+                .env("CLAUDE_CONFIG_DIR", f.path("claude"))
+                .env("CODEX_HOME", f.path("codex"))
+                .env("GEMINI_HOME", f.path("gemini"))
+                .env("T3CODE_HOME", f.path("t3"));
+            if no_color {
+                cmd.env("NO_COLOR", "1");
+            }
+            terminal(&mut cmd, &[], if args[0] == "doctor" { 1 } else { 0 })
+        };
+        let mut colored = run(false, "xterm", None);
+        assert!(colored.contains("\x1b[0m"), "{colored}");
+        for code in [0, 1, 2, 31, 32, 33, 34] {
+            colored = colored.replace(&format!("\x1b[{code}m"), "");
+        }
+        assert!(!colored.contains('\x1b'), "{colored}");
+        assert_eq!(colored, run(true, "xterm", None));
+        let plain = run(false, "xterm", Some("--plain"));
+        assert!(!plain.contains('\x1b'), "{plain}");
+        assert_eq!(plain, run(false, "dumb", None));
+        if args[0] != "--help" {
+            let json = run(false, "xterm", Some("--json"));
+            assert!(serde_json::from_str::<Value>(&json).unwrap().is_object());
+        }
+    }
 }
 
 #[test]
