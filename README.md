@@ -23,6 +23,36 @@ exclusive = ["cargo bench"]
 Run `berth explain pnpm nx test app` in the checkout to see the matching rule and the command
 your agent would run. This file specifies the interface.
 
+## Terminal and script output
+
+Berth uses your terminal's palette. Set `NO_COLOR=1` to keep the layout and keyboard
+controls without colors. Redirecting stdout, setting `TERM=dumb`, or passing `--plain`
+selects plain text and disables prompts.
+
+```sh
+berth doctor                     # Show problems and suggested fixes first
+berth sync --dry-run             # Preview file changes without prompts
+berth status --plain             # Use plain text even in a terminal
+berth doctor --json
+berth status --json
+berth explain --json -- cargo test -- --ignored
+```
+
+`doctor`, `status`, and `explain` accept either `--plain` or `--json`. A JSON report is one
+object on stdout. The format does not change the exit status.
+
+| Command | JSON fields |
+| --- | --- |
+| `doctor` | `ok` and `checks`. Each check has a `name`, `status`, and `detail`. Errors include `advice` and cause exit 1. |
+| `status` | `slots`, `used`, `running`, and `queue`. Each job has a `pid`, `command`, `mode` (shared, exclusive, or overtime), and elapsed `seconds` (null if unknown). |
+| `explain` | `command`, `decision`, `reason`, `rewrite`, `warnings`, and `steps`. Each step lists its matching rules in `matches` with `kind`, `pattern`, and `source`. |
+
+If `status` cannot inspect the queue or `explain` cannot start the analysis, the object
+has an `error` field. A missing runtime directory still gives `status` exit 0.
+Put the format flag before the command to inspect. In `berth explain -- cargo test --json`,
+`--json` belongs to Cargo. The launcher passes command arguments through unchanged.
+Agent hooks always use their own [JSON protocol](#hook).
+
 ## Running a command
 
 `berth [-x|--exclusive] [--no-cache] [--] <command> [args...]`
@@ -354,7 +384,7 @@ for examples to copy into individual repositories.
 
 ### Explaining a command
 
-`berth explain [--] <command> [args...]` uses the hook's parser and rules in the current directory.
+`berth explain [--plain|--json] [--] <command> [args...]` uses the hook's parser and rules in the current directory.
 It prints the project, matching patterns and sources, and the proposed rewrite or reason for
 passing or refusing. An explicit `skip` rule, an already wrapped command and an unmatched
 command are reported separately. It runs no command and takes no slot. Pass a single quoted shell line to
@@ -442,9 +472,15 @@ berth uninstall --dry-run
 `install` and `sync` use the same procedure. Both copy the running executable and reconcile
 the agent registrations. Run `berth sync` after adding an agent or a T3 Code provider. This
 uses your current binary. To upgrade, run `sync` from the new version as shown above.
-`install`, `sync` and `uninstall` print their plan first, with a unified diff for text files.
-`--dry-run` stops after the plan. Repeating a completed setup with the same binary changes
-nothing.
+`install`, `sync`, and `uninstall` show the planned actions before writing files.
+Use `--dry-run` to see unified diffs and pending choices without changing anything.
+Plain text also includes the diffs. **`--plain` alone still applies changes.**
+Repeating a completed setup with the same binary changes nothing.
+
+When stdin, stdout, and stderr are terminals, `install` and `sync` offer choices inline.
+Use **↑** and **↓** to move and **Enter** to select. At any prompt, **Esc** or **Ctrl+C**
+cancels the whole plan before Berth writes any changes and exits with status 130.
+For unattended setup use `--plain` with the profile policy and configuration file you want.
 
 | Option | Default |
 | --- | --- |
@@ -499,8 +535,8 @@ Setup proceeds in the following order.
 
 For a missing profile file, press Enter to link `hooks.json` to the main file. This shares
 **all** hooks and future edits in both directions. Berth creates the main directory if needed.
-Choose `create` for an independent file or `skip` to leave the profile alone. If a separate file
-already exists, Berth asks before adding or updating its entry. If a symlink is broken, Berth
+Choose **Create separate file** for an independent file or **Skip** to leave the profile alone.
+If a separate file already exists, Berth asks before adding or updating its entry. If a symlink is broken, Berth
 offers to repair it. Both prompts default to skipping. Profiles already set up need no answer.
 
 For unattended setup use one of these options.
@@ -512,8 +548,8 @@ For unattended setup use one of these options.
 - `--agy-profiles=skip` skips the T3 profile step. Profiles already linked to the main file
   still see its updates. Use `--no-antigravity` to skip both the main file and the profiles.
 
-Without a terminal or a policy, unresolved profiles are left alone. A dry run lists pending
-decisions. An actual run reports incomplete setup and still applies the other planned changes.
+Without prompts or a policy, unresolved profiles are left alone. A dry run lists pending
+decisions. An actual run applies the other planned changes and exits 1 for incomplete setup.
 
 ### Checking and removing an installation
 

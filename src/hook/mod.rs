@@ -7,15 +7,18 @@
 //! continue unchanged.
 
 mod analyze;
+mod explain;
 mod pattern;
 mod policy;
 mod rules;
 mod shell;
 
-use crate::{config, project};
+use crate::{config, project, ui};
 use analyze::{Context, Decision};
+use explain::Trace;
 use policy::Patterns;
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -75,11 +78,16 @@ fn respond(harness: Harness, input: &str) -> Option<Value> {
 
 /// The analysis with the machine's configuration; `None` when the configuration cannot be loaded.
 fn decide(command: &str, cwd: PathBuf) -> Option<Decision> {
-    Some(evaluate(command, cwd, &config::load().ok()?, false))
+    Some(evaluate(command, cwd, &config::load().ok()?, None))
 }
 
 // @mara implements REQ-EXPLAIN
-fn evaluate(command: &str, cwd: PathBuf, cfg: &config::Config, explain: bool) -> Decision {
+fn evaluate(
+    command: &str,
+    cwd: PathBuf,
+    cfg: &config::Config,
+    trace: Option<&RefCell<Trace>>,
+) -> Decision {
     let patterns = Patterns::new(cfg);
     let self_path = std::env::current_exe()
         .ok()
@@ -90,7 +98,7 @@ fn evaluate(command: &str, cwd: PathBuf, cfg: &config::Config, explain: bool) ->
         cwd,
         home: std::env::var_os("HOME").map(PathBuf::from),
         project_of: &project_of,
-        explain,
+        trace,
         prefix: Default::default(),
         self_path,
     };
@@ -99,14 +107,15 @@ fn evaluate(command: &str, cwd: PathBuf, cfg: &config::Config, explain: bool) ->
 
 /// A single shell string works for pipelines and `cd`. With multiple arguments,
 /// preserve the word boundaries the caller's shell has already established.
-pub fn explain(args: &[String]) -> ExitCode {
+// @mara implements REQ-CLI-OUTPUT
+pub fn explain(args: &[String], format: ui::Format) -> ExitCode {
     let args = match args {
         [first, rest @ ..] if first == "--" => rest,
         _ => args,
     };
     let command = match args {
         [] => {
-            eprintln!("berth: usage: berth explain [--] <command> [args...]");
+            eprintln!("berth: usage: berth explain [--plain|--json] [--] <command> [args...]");
             return ExitCode::from(2);
         }
         [line] => line.clone(),
@@ -116,25 +125,29 @@ pub fn explain(args: &[String]) -> ExitCode {
             .collect::<Vec<_>>()
             .join(" "),
     };
+    let failure = |error: String| {
+        if format == ui::Format::Json {
+            println!("{}", json!({"error": error}));
+        }
+        let error = if format == ui::Format::Terminal {
+            ui::clean(error)
+        } else {
+            error
+        };
+        eprintln!("berth: {error}");
+        ExitCode::FAILURE
+    };
     let cfg = match config::load() {
         Ok(cfg) => cfg,
-        Err(e) => {
-            eprintln!("berth: {e}");
-            return ExitCode::FAILURE;
-        }
+        Err(e) => return failure(e),
     };
     let cwd = match std::env::current_dir() {
         Ok(dir) => dir,
-        Err(e) => {
-            eprintln!("berth: cannot find working directory: {e}");
-            return ExitCode::FAILURE;
-        }
+        Err(e) => return failure(format!("cannot find working directory: {e}")),
     };
-    match evaluate(&command, cwd, &cfg, true) {
-        Decision::Pass => {}
-        Decision::Rewrite { command, .. } => println!("Rewrite: {command}"),
-        Decision::Refuse { reason } => println!("Decision: refuse\nReason: {reason}"),
-    }
+    let trace = RefCell::new(Trace::default());
+    let decision = evaluate(&command, cwd, &cfg, Some(&trace));
+    trace.into_inner().print(format, &command, decision);
     ExitCode::SUCCESS
 }
 

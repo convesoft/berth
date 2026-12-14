@@ -39,7 +39,7 @@ impl Plan {
             } else if let Err(e) = link.apply() {
                 run.problem("antigravity", format!("{}: {e}", link.path.display()));
             } else {
-                say("antigravity", "linked", link.path.display());
+                run.say("antigravity", "linked", link.path.display());
             }
         }
         installed
@@ -89,12 +89,12 @@ fn file_change(file: &Path, command: &str, run: &mut Run) -> Option<FileChange> 
     Some(change)
 }
 
-pub(super) fn plan(o: &Options, bin: &Path, run: &mut Run) -> Plan {
+pub(super) fn plan(o: &Options, bin: &Path, run: &mut Run) -> Result<Plan, ExitCode> {
     let command = hook_command(bin, "antigravity");
     let mut plan = Plan::default();
     let main = o.gemini_dir.join("config/hooks.json");
     let mut main_planned = false;
-    for file in antigravity_targets(o, true, run) {
+    for file in run.targets(o, true) {
         if file == main {
             main_planned = true;
             if file.is_symlink() && !file.exists() {
@@ -107,11 +107,11 @@ pub(super) fn plan(o: &Options, bin: &Path, run: &mut Run) -> Plan {
                 );
                 continue;
             }
-            plan.main = file_change(&main, &command, run).inspect(FileChange::show);
+            plan.main = file_change(&main, &command, run).inspect(|c| c.show(run));
             continue;
         }
         if o.profiles == Profiles::Skip {
-            say("antigravity", "skip", file.display());
+            run.say("antigravity", "skip", file.display());
             continue;
         }
         let broken = if file.is_symlink()
@@ -134,7 +134,7 @@ pub(super) fn plan(o: &Options, bin: &Path, run: &mut Run) -> Plan {
                 continue;
             };
             if !change.changes() {
-                change.show();
+                change.show(run);
                 plan.separate.push(change);
                 continue;
             }
@@ -142,42 +142,62 @@ pub(super) fn plan(o: &Options, bin: &Path, run: &mut Run) -> Plan {
         };
         let existing = change.as_ref().is_some_and(|c| c.old.is_some());
         let action = if o.profiles == Profiles::Ask {
-            let name = file.display();
-            let (question, choices, answers) = if let Some(target) = &broken {
+            let name = if o.interactive() {
+                let profile = file
+                    .strip_prefix(o.t3_dir.join("userdata/providers/antigravity"))
+                    .ok()
+                    .and_then(|path| path.components().next());
+                match profile {
+                    Some(id) => format!(
+                        "T3 profile {} · hooks.json",
+                        id.as_os_str().to_string_lossy()
+                    ),
+                    None => brief(&file.to_string_lossy()),
+                }
+            } else {
+                file.display().to_string()
+            };
+            let destination = if o.interactive() {
+                brief(&main.to_string_lossy())
+            } else {
+                main.display().to_string()
+            };
+            let (question, choices) = if let Some(target) = &broken {
                 (
                     format!(
-                        "{name} is a broken link to {}. Replace with a link to {}?",
-                        target.display(),
-                        main.display()
+                        "{name} is a broken link to {}. Relink to {destination} and share all hooks and edits both ways?",
+                        target.display()
                     ),
-                    &["Skip", "repair"][..],
-                    &[Profiles::Skip, Profiles::Symlink][..],
+                    &[("Skip", Profiles::Skip), ("Repair link", Profiles::Symlink)][..],
                 )
             } else if existing {
                 (
-                    format!(
-                        "{name} already exists. Update {} with Berth hooks?",
-                        real_path(&file).display()
-                    ),
-                    &["Skip", "update"][..],
-                    &[Profiles::Skip, Profiles::Separate][..],
+                    if file.is_symlink() {
+                        format!(
+                            "{name} already exists. Add Berth to {} and keep existing hooks?",
+                            real_path(&file).display()
+                        )
+                    } else {
+                        format!("{name} already exists. Add Berth and keep existing hooks?")
+                    },
+                    &[
+                        ("Skip", Profiles::Skip),
+                        ("Update hooks", Profiles::Separate),
+                    ][..],
                 )
             } else {
                 (
                     format!(
-                        "{name} is missing. Link to {} (recommended, shares all hooks), create a separate file or skip?",
-                        main.display()
+                        "{name} is missing. Linking to {destination} (recommended) shares all hooks and future edits both ways."
                     ),
-                    &["Link", "create", "skip"][..],
-                    &[Profiles::Symlink, Profiles::Separate, Profiles::Skip][..],
+                    &[
+                        ("Link to main hooks", Profiles::Symlink),
+                        ("Create separate file", Profiles::Separate),
+                        ("Skip", Profiles::Skip),
+                    ][..],
                 )
             };
-            let answer = if o.dry_run {
-                None
-            } else {
-                prompt(&question, choices)
-            };
-            let Some(answer) = answer else {
+            if !o.interactive() {
                 let policies = if broken.is_some() {
                     "symlink|skip"
                 } else if existing {
@@ -187,13 +207,13 @@ pub(super) fn plan(o: &Options, bin: &Path, run: &mut Run) -> Plan {
                 };
                 let message = format!("{question} Pass --agy-profiles={policies}.");
                 if o.dry_run {
-                    say("antigravity", "pending", message);
+                    run.say("antigravity", "pending", message);
                 } else {
                     run.problem("antigravity", message);
                 }
                 continue;
-            };
-            answers[answer]
+            }
+            menu::choose(&question, choices)?
         } else {
             o.profiles
         };
@@ -202,7 +222,7 @@ pub(super) fn plan(o: &Options, bin: &Path, run: &mut Run) -> Plan {
                 // A user who only runs agy inside T3 may not have a Gemini directory yet.
                 if !main_planned {
                     main_planned = true;
-                    plan.main = file_change(&main, &command, run).inspect(FileChange::show);
+                    plan.main = file_change(&main, &command, run).inspect(|c| c.show(run));
                 }
                 if plan.main.is_none() {
                     run.problem(
@@ -211,7 +231,7 @@ pub(super) fn plan(o: &Options, bin: &Path, run: &mut Run) -> Plan {
                     );
                     continue;
                 }
-                say(
+                run.say(
                     "antigravity",
                     "symlink",
                     format!("{} -> {}", file.display(), main.display()),
@@ -223,10 +243,10 @@ pub(super) fn plan(o: &Options, bin: &Path, run: &mut Run) -> Plan {
                 });
             }
             Profiles::Separate if let Some(change) = change => {
-                change.show();
+                change.show(run);
                 plan.separate.push(change);
             }
-            Profiles::Skip => say("antigravity", "skip", file.display()),
+            Profiles::Skip => run.say("antigravity", "skip", file.display()),
             _ => run.problem(
                 "antigravity",
                 format!(
@@ -236,5 +256,5 @@ pub(super) fn plan(o: &Options, bin: &Path, run: &mut Run) -> Plan {
             ),
         }
     }
-    plan
+    Ok(plan)
 }

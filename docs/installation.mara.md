@@ -37,3 +37,41 @@ the installation and agent profiles unchanged.
 Setup preserves unrelated settings and hooks. Repeating a completed setup
 with the same binary and inputs changes nothing. Uninstall removes Berth's
 registrations and keeps unrelated hooks and settings.
+
+---
+
+<a id="01M9T98PSJ2Z7T9ZRFJN21WS3N"></a>
+
+### Keep terminal reports readable and automation predictable
+
+| Type | Requirement |
+| --- | --- |
+| ID | REQ-CLI-OUTPUT |
+| Status | Accepted |
+| Enforcement | Behavioral |
+| Contributes to | [GOAL-AGENT-CONTROL](product.mara.md#01M9T4WTFT353FVQVT65V76B60) |
+
+On a terminal, Berth groups help and reports and uses the terminal palette.
+A nonempty `NO_COLOR` disables color. Piped output and `--plain` use plain text.
+`doctor`, `status`, and `explain` also accept `--json`. They report the same
+findings and exit status in each format. Hooks and launched commands keep
+their existing streams and arguments.
+
+---
+
+<a id="01M9T98PSY7XPR3QGV96T87ZQS"></a>
+
+### Choose setup actions with the keyboard
+
+| Type | Requirement |
+| --- | --- |
+| ID | REQ-SETUP-MENU |
+| Status | Accepted |
+| Enforcement | Behavioral |
+| Contributes to | [GOAL-AGENT-CONTROL](product.mara.md#01M9T4WTFT353FVQVT65V76B60) |
+
+In an interactive terminal, `install` and `sync` offer arrow keys and Enter
+for hardware settings and profile choices. Linking shares all hooks in both
+directions. Existing files and broken links default to Skip. Esc or Ctrl+C
+at a prompt cancels the plan before any installation changes. Dry runs,
+`--plain`, and unattended setup never prompt.

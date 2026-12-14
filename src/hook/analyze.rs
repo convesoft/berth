@@ -1,11 +1,12 @@
 //! Decides what the hook does with a command string: let it pass, rewrite it with the prefix in
 //! front of each heavy simple command, or refuse it and show the prefixed form.
 
+use super::explain::Trace;
 use super::pattern::Pattern;
 use super::policy::{Patterns, Rules};
 use super::rules::{self, Chain, Flags, Runner};
 use super::shell::{self, Construct, Place, Script, Simple, Word};
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
@@ -16,7 +17,7 @@ pub struct Context<'a> {
     pub home: Option<PathBuf>,
     /// The machine's project name and the current checkout's root.
     pub project_of: &'a dyn Fn(&Path) -> (String, Option<PathBuf>),
-    pub explain: bool,
+    pub trace: Option<&'a RefCell<Trace>>,
     /// The prefix to insert, quoted for the shell: `berth` or the path of this executable.
     pub prefix: OnceCell<String>,
     /// The path of this executable, also recognised as an existing prefix.
@@ -52,13 +53,12 @@ pub fn analyze(cx: &Context, command: &str) -> Decision {
     let a = Analyzer {
         cx,
         projects: RefCell::new(HashMap::new()),
-        pass_reason: Cell::new(None),
     };
     let script = match shell::parse(command) {
         Ok(script) => script,
         Err(_) => {
             return match a.crude(command, &cx.cwd) {
-                None => a.pass(),
+                None => Decision::Pass,
                 Some(found) => Decision::Refuse {
                     reason: a.unparsed_reason(&found),
                 },
@@ -98,15 +98,14 @@ pub fn analyze(cx: &Context, command: &str) -> Decision {
         };
     }
     if plan.edits.is_empty() {
-        return a.pass();
+        return Decision::Pass;
     }
-    if cx.explain {
-        let mode = match (plan.shared, plan.exclusive) {
+    if let Some(trace) = cx.trace {
+        trace.borrow_mut().decision = Some(match (plan.shared, plan.exclusive) {
             (true, true) => "shared and exclusive",
             (_, true) => "exclusive",
             _ => "shared",
-        };
-        println!("Decision: {mode}");
+        });
     }
     Decision::Rewrite {
         command: apply(command, &plan.edits),
@@ -254,50 +253,39 @@ fn apply(command: &str, edits: &[(usize, String)]) -> String {
 struct Analyzer<'a> {
     cx: &'a Context<'a>,
     projects: RefCell<HashMap<PathBuf, (String, Rules)>>,
-    pass_reason: Cell<Option<&'static str>>,
 }
 
 impl Analyzer<'_> {
-    fn pass(&self) -> Decision {
-        if self.cx.explain {
-            match self.pass_reason.get() {
-                Some(reason) => println!("Decision: {reason}"),
-                None => println!("Reason: No matching rule\nDecision: unchanged"),
-            }
-        }
-        Decision::Pass
-    }
-
     /// An explicit skip also prevents looking inside a script. With no match we must
     /// still look for configured commands in e.g. `bash -c`.
     fn matched(&self, dir: &Path, matches: impl Fn(&Pattern) -> bool) -> Option<Found> {
         let mut projects = self.projects.borrow_mut();
+        let mut first = false;
         let (name, checkout) = projects.entry(dir.to_owned()).or_insert_with(|| {
+            first = true;
             let (name, root) = (self.cx.project_of)(dir);
-            if self.cx.explain {
-                println!("Project: {name}");
-            }
             let rules = root
                 .as_deref()
                 .map(Rules::checkout)
                 .transpose()
                 .unwrap_or_else(|error| {
-                    if self.cx.explain {
-                        eprintln!("berth: ignoring {error}");
+                    if let Some(trace) = self.cx.trace {
+                        trace
+                            .borrow_mut()
+                            .warnings
+                            .push(format!("ignoring {error}"));
                     }
                     None
                 });
             (name, rules.unwrap_or_default())
         });
-        let Some(selection) = self.cx.patterns.classify(name, checkout, matches) else {
+        let selection = self.cx.patterns.classify(name, checkout, matches);
+        if let Some(trace) = self.cx.trace {
+            trace.borrow_mut().record(name, first, selection.as_ref());
+        }
+        let Some(selection) = selection else {
             return Some(Found::default());
         };
-        if self.cx.explain {
-            selection.explain();
-            if selection.flags().is_none() {
-                self.pass_reason.set(Some("skip"));
-            }
-        }
         selection.flags().map(|flags| Found { heavy: true, flags })
     }
 
@@ -323,30 +311,14 @@ impl Analyzer<'_> {
     fn verdict(&self, words: &[Word], timed: bool, dir: &Path, depth: usize) -> Verdict {
         let self_path = self.cx.self_path.as_deref();
         let chain = rules::chain(words, self_path);
-        if self.cx.explain {
-            let text: Vec<_> = words.iter().map(|w| w.text.as_str()).collect();
-            println!("Command: {}", text.join(" "));
+        if let Some(trace) = self.cx.trace {
+            trace.borrow_mut().begin(words, &chain);
         }
         if chain.bypass || chain.empty {
-            if self.cx.explain {
-                self.pass_reason.set(Some("unchanged"));
-                println!(
-                    "Reason: {}",
-                    if chain.bypass {
-                        "BERTH_BYPASS=1"
-                    } else {
-                        "No command to wrap"
-                    }
-                );
-            }
             return Verdict::Pass;
         }
         if let Some(berth) = chain.berth {
-            if self.cx.explain {
-                println!("Existing prefix: berth{}", berth.flags.text());
-                self.pass_reason.set(Some("already wrapped"));
-            }
-            if berth.flags.exclusive && berth.flags.no_cache && !self.cx.explain {
+            if berth.flags.exclusive && berth.flags.no_cache && self.cx.trace.is_none() {
                 return Verdict::Pass;
             }
             let below = words.get(berth.below..).unwrap_or(&[]);
@@ -521,6 +493,9 @@ impl Analyzer<'_> {
         const MAX_WORDS: usize = 256;
         if text.len() > 64 * 1024 {
             return None;
+        }
+        if let Some(trace) = self.cx.trace {
+            trace.borrow_mut().fallback();
         }
         text.split([';', '&', '|', '(', ')', '\n', '`'])
             .find_map(|segment| {

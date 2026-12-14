@@ -718,6 +718,8 @@ fn stdin_stdout_stderr_arguments_and_directory_pass_through() {
         "sh",
         "a b",
         "",
+        "--json",
+        "--plain",
         "-x",
         "--",
     ]);
@@ -725,7 +727,7 @@ fn stdin_stdout_stderr_arguments_and_directory_pass_through() {
     let here = env.dir.canonicalize().unwrap();
     assert_eq!(
         text(&out.stdout),
-        format!("[a b][][-x][--]\n{}\n", here.display())
+        format!("[a b][][--json][--plain][-x][--]\n{}\n", here.display())
     );
     assert_eq!(text(&out.stderr), "oops\n");
 }
@@ -773,6 +775,13 @@ fn signal_while_waiting_ends_berth_and_leaves_no_queue_entry() {
     assert!(!env.logged("start term"));
 }
 
+fn status_json(env: &Env) -> serde_json::Value {
+    let out = env.output(&["status", "--json"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+// @mara verifies REQ-CLI-OUTPUT
 #[test]
 fn status_shows_slots_holders_and_the_queue() {
     let mut env = Env::new("slots = 1\nwait_shared_secs = 120\nwait_exclusive_secs = 120\n");
@@ -780,6 +789,14 @@ fn status_shows_slots_holders_and_the_queue() {
     assert_eq!(
         status(&env),
         "slots: 0 of 1 in use\nrunning: none\nqueue: empty\n"
+    );
+    assert_eq!(
+        text(&env.output(&["status", "--plain"]).stdout),
+        status(&env)
+    );
+    assert_eq!(
+        status_json(&env),
+        serde_json::json!({"slots":1, "used":0, "running":[], "queue":[]})
     );
     let h = env.spawn_holder("h", &[]);
     env.wait_started("h");
@@ -800,6 +817,22 @@ fn status_shows_slots_holders_and_the_queue() {
     assert!(line(h).contains("shared") && line(h).contains("sh -c 'echo start h"));
     assert!(line(x).trim_start().starts_with("1. ") && line(x).contains("exclusive"));
     assert!(line(w).trim_start().starts_with("2. ") && line(w).contains("shared"));
+    let report = status_json(&env);
+    assert_eq!(report["used"], 1);
+    let job = &report["running"][0];
+    assert_eq!(job["pid"], h);
+    assert_eq!(job["mode"], "shared");
+    assert!(job["seconds"].is_u64());
+    assert!(
+        job["command"]
+            .as_str()
+            .unwrap()
+            .starts_with("sh -c 'echo start h")
+    );
+    assert_eq!(report["queue"][0]["pid"], x);
+    assert_eq!(report["queue"][0]["mode"], "exclusive");
+    assert_eq!(report["queue"][1]["pid"], w);
+    assert_eq!(report["queue"][1]["mode"], "shared");
     env.release("h");
     env.wait_started("x");
     let shown = status(&env);
@@ -811,4 +844,50 @@ fn status_shows_slots_holders_and_the_queue() {
     );
     env.release("x");
     assert!(env.wait_exit("w").success());
+}
+
+// @mara verifies REQ-CLI-OUTPUT
+#[test]
+fn status_counts_all_slots_for_an_exclusive_holder_and_none_for_overtime() {
+    let mut env = Env::new("slots = 3\nwait_shared_secs = 0\n");
+    env.spawn_holder("exclusive", &["-x"]);
+    env.wait_started("exclusive");
+    env.spawn_holder("overtime", &[]);
+    env.wait_started("overtime");
+    let report = status_json(&env);
+    assert_eq!(report["used"], 3);
+    assert_eq!(report["running"][0]["mode"], "exclusive");
+    assert_eq!(report["running"][1]["mode"], "overtime");
+    env.release("exclusive");
+    assert!(env.wait_exit("exclusive").success());
+    assert_eq!(status_json(&env)["used"], 0);
+    env.release("overtime");
+    assert!(env.wait_exit("overtime").success());
+}
+
+// @mara verifies REQ-CLI-OUTPUT
+#[test]
+fn status_distinguishes_an_unavailable_queue_from_an_empty_queue() {
+    let env = Env::new("slots = 2\n");
+    let missing = env
+        .berth(&["status", "--json"])
+        .env_remove("BERTH_RUNTIME_DIR")
+        .env_remove("XDG_RUNTIME_DIR")
+        .output()
+        .unwrap();
+    assert!(missing.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&missing.stdout).unwrap();
+    assert!(
+        report["error"]
+            .as_str()
+            .unwrap()
+            .contains("BERTH_RUNTIME_DIR")
+    );
+
+    fs::write(env.slots_dir(), "not a directory").unwrap();
+    let unreadable = env.output(&["status", "--json"]);
+    assert_eq!(unreadable.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&unreadable.stdout).unwrap();
+    assert!(report["error"].as_str().unwrap().contains("cannot read"));
+    assert!(text(&unreadable.stderr).starts_with("berth:"));
 }

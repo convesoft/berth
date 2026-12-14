@@ -55,7 +55,7 @@ fn decide_with(prefix: &str, self_path: &str, cwd: &str, command: &str) -> Decis
         cwd: PathBuf::from(cwd),
         home: Some(PathBuf::from("/home/me")),
         project_of: &project_of,
-        explain: false,
+        trace: None,
         prefix: prefix.to_owned().into(),
         self_path: Some(self_path.into()),
     };
@@ -583,7 +583,7 @@ fn example_configuration() {
             cwd: PathBuf::from("/src").join(project),
             home: None,
             project_of: &project_of,
-            explain: false,
+            trace: None,
             prefix: "berth".to_owned().into(),
             self_path: None,
         };

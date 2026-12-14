@@ -758,6 +758,61 @@ fn invalid_checkout_files_are_ignored_and_machine_rules_still_apply() {
     assert_eq!(hook.bash("claude", "bad", &dir.0, "test"), None);
 }
 
+// @mara verifies REQ-CLI-OUTPUT
+#[test]
+fn explain_formats_preserve_hook_decisions_and_argument_boundaries() {
+    let dir = Dir::new();
+    let hook = Hook::new(&dir)
+        .config("shared = ['cargo test']\nexclusive = ['cargo bench']\nskip = ['cargo fmt']");
+    let line = "cargo test --json | tail && cargo bench";
+    let answer = hook.bash("codex", "formats", &dir.0, line);
+    let explain = |args: &[&str]| {
+        let out = Command::new(BERTH)
+            .current_dir(&dir.0)
+            .arg("explain")
+            .args(args)
+            .env("BERTH_CONFIG", dir.path("config.toml"))
+            .env("BERTH_RUNTIME_DIR", dir.path("explain-runtime"))
+            .env("PATH", &hook.path)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(out.stderr.is_empty(), "{out:?}");
+        assert!(!out.stdout.contains(&0x1b));
+        out.stdout
+    };
+    assert_eq!(explain(&[line]), explain(&["--plain", line]));
+    let json = |args: &[&str]| -> Value { serde_json::from_slice(&explain(args)).unwrap() };
+    let report = json(&["--json", line]);
+    assert_eq!(report["command"], line);
+    assert_eq!(report["decision"], "shared and exclusive");
+    assert_eq!(
+        report["rewrite"],
+        output(&answer)["updatedInput"]["command"]
+    );
+    let steps = &report["steps"];
+    assert_eq!(
+        steps[0]["matches"][0],
+        json!({
+            "kind": "shared", "pattern": "cargo test", "source": dir.path("config.toml")
+        })
+    );
+    assert_eq!(steps[1]["matches"], json!([]));
+    assert_eq!(steps[2]["matches"][0]["kind"], "exclusive");
+    let report = json(&["--json", "--", "cargo", "test", "--plain", "two words"]);
+    assert_eq!(report["command"], "cargo test --plain 'two words'");
+    assert_eq!(json(&["--json", "cargo fmt"])["decision"], "skip");
+    let pass = json(&["--json", "touch marker"]);
+    assert_eq!(pass["decision"], "unchanged");
+    assert_eq!(pass["reason"], "No matching rule");
+    let refusal = json(&["--json", "for x in a; do cargo test; done"]);
+    assert_eq!(refusal["decision"], "refuse");
+    assert!(refusal["reason"].as_str().unwrap().contains("loop"));
+    assert!(refusal["rewrite"].is_null());
+    assert!(!dir.path("marker").exists());
+    assert!(!dir.path("explain-runtime").exists());
+}
+
 // @mara verifies REQ-EXPLAIN
 #[test]
 fn explain_reports_the_same_rules_and_rewrite_without_executing_the_command() {

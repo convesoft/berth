@@ -141,13 +141,8 @@ impl Selection<'_> {
         }
     }
 
-    pub fn explain(&self) {
-        let show = |kind: &str, hit: &Hit| {
-            println!(
-                "Matched: {kind} = {:?}\nSource: {}",
-                hit.pattern.text, hit.source
-            );
-        };
+    pub fn for_each_match(&self, mut visit: impl FnMut(&'static str, &str, &str)) {
+        let mut show = |kind, hit: &Hit| visit(kind, &hit.pattern.text, hit.source);
         match self {
             Selection::Skip(hit) => show("skip", hit),
             Selection::Queue {
