@@ -66,3 +66,16 @@ pub fn style(tone: Tone, text: impl std::fmt::Display) -> String {
     };
     format!("\x1b[{code}m{text}\x1b[0m")
 }
+
+// @mara implements REQ-CLI-OUTPUT
+pub fn print_help(text: &str, terminal: bool) {
+    use io::Write;
+    let mut out = io::stdout().lock();
+    for line in text.lines() {
+        let _ = if terminal && line.starts_with(char::is_alphabetic) && !line.ends_with('.') {
+            writeln!(out, "{}", style(Tone::Bold, line))
+        } else {
+            writeln!(out, "{line}")
+        };
+    }
+}

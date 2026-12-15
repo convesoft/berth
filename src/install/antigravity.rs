@@ -89,6 +89,7 @@ fn file_change(file: &Path, command: &str, run: &mut Run) -> Option<FileChange> 
     Some(change)
 }
 
+// @mara implements REQ-SETUP-MENU
 pub(super) fn plan(o: &Options, bin: &Path, run: &mut Run) -> Result<Plan, ExitCode> {
     let command = hook_command(bin, "antigravity");
     let mut plan = Plan::default();
@@ -141,7 +142,13 @@ pub(super) fn plan(o: &Options, bin: &Path, run: &mut Run) -> Result<Plan, ExitC
             Some(change)
         };
         let existing = change.as_ref().is_some_and(|c| c.old.is_some());
-        let action = if o.profiles == Profiles::Ask {
+        let action = if o.profiles == Profiles::Auto {
+            if existing {
+                Profiles::Separate
+            } else {
+                Profiles::Symlink
+            }
+        } else if o.profiles == Profiles::Ask {
             let name = if o.interactive() {
                 let profile = file
                     .strip_prefix(o.t3_dir.join("userdata/providers/antigravity"))
@@ -199,11 +206,11 @@ pub(super) fn plan(o: &Options, bin: &Path, run: &mut Run) -> Result<Plan, ExitC
             };
             if !o.interactive() {
                 let policies = if broken.is_some() {
-                    "symlink|skip"
+                    "symlink|auto|skip"
                 } else if existing {
-                    "separate|skip"
+                    "separate|auto|skip"
                 } else {
-                    "symlink|separate|skip"
+                    "symlink|separate|auto|skip"
                 };
                 let message = format!("{question} Pass --agy-profiles={policies}.");
                 if o.dry_run {
@@ -247,10 +254,17 @@ pub(super) fn plan(o: &Options, bin: &Path, run: &mut Run) -> Result<Plan, ExitC
                 plan.separate.push(change);
             }
             Profiles::Skip => run.say("antigravity", "skip", file.display()),
+            Profiles::Symlink => run.problem(
+                "antigravity",
+                format!(
+                    "{} cannot be replaced by --agy-profiles=symlink; pass --agy-profiles=separate or --agy-profiles=auto",
+                    file.display()
+                ),
+            ),
             _ => run.problem(
                 "antigravity",
                 format!(
-                    "{} cannot be replaced with this policy. Run berth sync interactively",
+                    "{} cannot be replaced by --agy-profiles=separate; pass --agy-profiles=symlink or --agy-profiles=auto",
                     file.display()
                 ),
             ),

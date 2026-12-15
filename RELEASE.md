@@ -10,8 +10,8 @@ Cargo.toml supplies the version for all three public npm packages. Use
 
 The Linux binaries target glibc 2.35 or later. Each native package includes
 the dependency and Rust standard library notices. The launcher has no install
-script. Running `npx -y @convesoft/berth@next install` copies the native binary
-to `~/.local/bin/berth`. Run `npx -y @convesoft/berth@next sync` to refresh it.
+script. Running `npx -y @convesoft/berth install` copies the native binary
+to `~/.local/bin/berth`. Run `npx -y @convesoft/berth sync` to refresh it.
 Agent hooks call that copy directly, even if npm clears its cache.
 
 ## Before the first release

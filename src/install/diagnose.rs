@@ -68,7 +68,10 @@ impl Report {
             Format::Plain => {
                 for check in self.checks {
                     match check.status {
-                        Status::Error { .. } => err!("berth: {}: {}", check.name, check.detail),
+                        Status::Error { advice } => {
+                            err!("berth: {}: {}", check.name, check.detail);
+                            err!("berth: advice: {advice}");
+                        }
                         Status::Warning => err!("berth: warning: {}", check.detail),
                         status => out!("{:<7} {:<8} {}", check.name, status.label(), check.detail),
                     }
@@ -144,7 +147,7 @@ impl Report {
 
 // @mara implements REQ-CLI-OUTPUT
 pub fn doctor(args: &[String]) -> ExitCode {
-    let o = match options(args, Action::Doctor) {
+    let o = match options("doctor", args, Action::Doctor) {
         Ok(o) => o,
         Err(code) => return code,
     };
@@ -310,19 +313,11 @@ fn runtime() -> Result<PathBuf, String> {
 }
 
 fn check_file(harness: &'static str, file: &Path, bin: &Path, o: &Options, run: &mut Report) {
-    // Plain text keeps the original inline instruction. Other formats show advice separately.
-    let issue = |reason: &str, instruction: &str| {
-        if o.format == Format::Plain {
-            format!("{reason}, {instruction}")
-        } else {
-            reason.to_owned()
-        }
-    };
     let mut advice = "Check the hook file and its permissions.";
     let mut check = || -> Result<(), String> {
         let Some(text) = read_text(file)? else {
             advice = "Preview hook changes with berth sync --dry-run.";
-            return Err(issue("missing", "run berth sync"));
+            return Err("missing".into());
         };
         let command = hook_command(bin, harness);
         let doc = serde_json::from_str::<Value>(&text).map_err(|e| e.to_string())?;
@@ -347,10 +342,7 @@ fn check_file(harness: &'static str, file: &Path, bin: &Path, o: &Options, run: 
         }) || (agy && !has(&section["SessionStart"]))
         {
             advice = "Preview hook changes with berth sync --dry-run.";
-            return Err(issue(
-                "missing or stale hook",
-                "check with berth sync --dry-run",
-            ));
+            return Err("missing or stale hook".into());
         }
         if harness == "codex" {
             advice = "Check that Codex can read its hooks and settings.";
@@ -387,7 +379,7 @@ fn check_file(harness: &'static str, file: &Path, bin: &Path, o: &Options, run: 
                     .and_then(toml::Value::as_str);
                 if found != Some(&hash) {
                     advice = "Preview changes to Codex trust with berth sync --dry-run.";
-                    return Err(issue("missing or stale Codex trust", "run berth sync"));
+                    return Err("missing or stale Codex trust".into());
                 }
             }
         }

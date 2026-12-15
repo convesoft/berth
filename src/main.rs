@@ -14,55 +14,88 @@ mod ui;
 
 use std::process::ExitCode;
 
-use ui::{Format, Tone, style};
+use ui::{Format, print_help};
 
 const USAGE: &str = "\
 Run a command
   berth [-x|--exclusive] [--no-cache] [--] <command> [args...]
-  $ berth cargo test                     Take one slot
-  $ berth --exclusive cargo bench        Wait to run alone
 
 Inspect
   berth status                           Show running commands and the queue
   berth explain [--] <command> [args...] Preview the hook decision
   berth doctor                           Check settings, hooks and resources
-  All three accept --plain and --json. Put the flag before the command.
-  $ berth explain --json cargo test
 
 Set up agents
   berth install                          Install the binary and agent hooks
   berth sync                             Find new profiles and update hooks
   berth uninstall                        Remove Berth and its registrations
-  Use --dry-run to preview changes or --plain for unattended setup.
-  Run berth install --help for paths and profile policies.
 
 Other commands
   berth hook <claude|codex|antigravity>  Read a JSON event from stdin
-  berth --help | --version";
+  berth --help | --version
+
+Examples
+  berth cargo test
+  berth --exclusive cargo bench
+  berth explain --json cargo test
+  berth install --dry-run
+
+Run berth <command> --help for command options and examples.";
+
+const STATUS_HELP: &str = "\
+Usage
+  berth status [--plain|--json]
+
+Show running commands, slot usage and waiting jobs without taking a lock.
+
+Options
+  --plain    Print plain text
+  --json     Print one JSON object with slots, used, running and queue
+
+Examples
+  berth status
+  berth status --plain
+  berth status --json";
+
+const EXPLAIN_HELP: &str = "\
+Usage
+  berth explain [--plain|--json] [--] <command> [args...]
+
+Preview the hook decision and matching rules without taking a slot or running the command.
+
+Options
+  --plain    Print plain text (put before the command)
+  --json     Print one JSON object with decision, rewrite, steps and warnings
+
+Examples
+  berth explain cargo test
+  berth explain --json -- cargo test -- --ignored
+  berth explain 'cd sub && pnpm test'";
 
 // @mara implements REQ-CLI-OUTPUT
-fn help(terminal: bool) {
-    for line in USAGE.lines() {
-        if terminal && line.starts_with(char::is_alphabetic) {
-            println!("{}", style(Tone::Bold, line));
-        } else {
-            println!("{line}");
-        }
-    }
-}
-
 fn report(name: &str, args: &[String]) -> ExitCode {
     let (format, rest) = if let Some(format) = args.first().and_then(|a| Format::flag(a)) {
         (format, &args[1..])
     } else {
         (Format::auto(), args)
     };
-    if matches!(rest, [flag] if flag == "-h" || flag == "--help") {
-        help(format == Format::Terminal);
+    if matches!(
+        rest,
+        [flag] | [flag, _]
+            if (flag == "-h" || flag == "--help")
+                && (rest.len() == 1 || rest[1] == "--plain")
+    ) {
+        let text = if name == "explain" {
+            EXPLAIN_HELP
+        } else {
+            STATUS_HELP
+        };
+        let terminal = format == Format::Terminal && rest.len() == 1;
+        print_help(text, terminal);
         return ExitCode::SUCCESS;
     }
     if rest.first().is_some_and(|arg| Format::flag(arg).is_some()) {
-        eprintln!("berth: choose one of --plain or --json");
+        eprintln!("berth: choose one of --plain or --json\n  berth {name} --json");
         return ExitCode::from(2);
     }
     if name == "explain" {
@@ -70,7 +103,9 @@ fn report(name: &str, args: &[String]) -> ExitCode {
     } else if rest.is_empty() {
         slots::status(format)
     } else {
-        eprintln!("berth: usage: berth status [--plain|--json]");
+        eprintln!(
+            "berth: usage: berth status [--plain|--json]\n  berth status --json\nRun berth status --help for options."
+        );
         ExitCode::from(2)
     }
 }
@@ -97,7 +132,10 @@ fn main() -> ExitCode {
     };
     match args.first().map(String::as_str) {
         None | Some("-h") | Some("--help") => {
-            help(Format::auto() == Format::Terminal && !args.iter().any(|a| a == "--plain"));
+            print_help(
+                USAGE,
+                Format::auto() == Format::Terminal && !args.iter().any(|a| a == "--plain"),
+            );
             ExitCode::SUCCESS
         }
         Some("-V") | Some("--version") => {
