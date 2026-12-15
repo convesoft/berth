@@ -33,8 +33,7 @@ pub fn main(args: &[String]) -> ExitCode {
         rest = &rest[1..];
     }
     if rest.is_empty() {
-        note("no command given");
-        return ExitCode::from(2);
+        return missing_command();
     }
     let argv = rest;
     let no_cache = cache::no_cache_requested(no_cache);
@@ -167,8 +166,7 @@ pub fn without_utf8(args: &[std::ffi::OsString]) -> ExitCode {
         rest = &rest[1..];
     }
     let Some(program) = rest.first() else {
-        note("no command given");
-        return ExitCode::from(2);
+        return missing_command();
     };
     if exclusive && std::env::var_os("BERTH_BYPASS").is_none_or(|v| v != "1") {
         note("exclusive: an argument is not valid UTF-8, so the command cannot be queued");
@@ -183,6 +181,14 @@ pub fn without_utf8(args: &[std::ffi::OsString]) -> ExitCode {
     let e = command.exec();
     note(&format!("cannot run {}: {e}", program.to_string_lossy()));
     ExitCode::from(CANNOT_RUN)
+}
+
+fn missing_command() -> ExitCode {
+    let _ = writeln!(
+        io::stderr(),
+        "berth: no command given\n  berth cargo test\n  berth --exclusive cargo bench\nRun berth --help for options."
+    );
+    ExitCode::from(2)
 }
 
 fn exit_code(status: ExitStatus) -> ExitCode {

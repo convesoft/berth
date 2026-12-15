@@ -40,7 +40,9 @@ pub fn main(args: &[String]) -> ExitCode {
         [h] if h == "antigravity" => Harness::Antigravity,
         _ => {
             // Exit 0 even here: exit status 2 from a hook blocks the tool call in Claude Code.
-            eprintln!("berth: usage: berth hook <claude|codex|antigravity>");
+            eprintln!(
+                "berth: usage: berth hook <claude|codex|antigravity>\n  berth hook claude < event.json"
+            );
             return ExitCode::SUCCESS;
         }
     };
@@ -115,7 +117,9 @@ pub fn explain(args: &[String], format: ui::Format) -> ExitCode {
     };
     let command = match args {
         [] => {
-            eprintln!("berth: usage: berth explain [--plain|--json] [--] <command> [args...]");
+            eprintln!(
+                "berth: usage: berth explain [--plain|--json] [--] <command> [args...]\n  berth explain cargo test\n  berth explain --json -- cargo test -- --ignored\nRun berth explain --help for options."
+            );
             return ExitCode::from(2);
         }
         [line] => line.clone(),

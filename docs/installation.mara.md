@@ -53,9 +53,11 @@ registrations and keeps unrelated hooks and settings.
 
 On a terminal, Berth groups help and reports and uses the terminal palette.
 A nonempty `NO_COLOR` disables color. Piped output and `--plain` use plain text.
+Each subcommand provides its own `--help` with valid flags and concrete examples.
 `doctor`, `status`, and `explain` also accept `--json`. They report the same
-findings and exit status in each format. Hooks and launched commands keep
-their existing streams and arguments.
+findings, repair advice, and exit status in each format. Usage errors fail fast
+with an example invocation. Hooks and launched commands keep their existing
+streams and arguments.
 
 ---
 
@@ -74,4 +76,7 @@ In an interactive terminal, `install` and `sync` offer arrow keys and Enter
 for hardware settings and profile choices. Linking shares all hooks in both
 directions. Existing files and broken links default to Skip. Esc or Ctrl+C
 at a prompt cancels the plan before any installation changes. Dry runs,
-`--plain`, and unattended setup never prompt.
+`--plain`, and unattended setup never prompt. Unattended setup accepts
+`--suggested-config` to write suggested hardware settings when no configuration
+exists and `--agy-profiles=auto` to link missing or broken profiles while
+updating existing profile files in place.

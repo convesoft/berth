@@ -30,6 +30,7 @@ fn doctor_reports_each_finding_in_plain_text_and_json() {
     let pipe = run(&[]);
     let plain = run(&["--plain"]);
     let json = run(&["--json"]);
+    let dry = run(&["--dry-run"]);
     let conflict = run(&["--plain", "--json"]);
     let files: Vec<_> = fs::read_dir(&home)
         .unwrap()
@@ -38,6 +39,8 @@ fn doctor_reports_each_finding_in_plain_text_and_json() {
     fs::remove_dir_all(&home).unwrap();
 
     assert_eq!(files, [config]);
+    assert_eq!(dry.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&dry.stderr).contains("--dry-run is not used with doctor"));
     assert_eq!(conflict.status.code(), Some(2));
     assert_eq!(pipe.status.code(), Some(1));
     assert_eq!(pipe, plain);
@@ -74,6 +77,17 @@ fn doctor_reports_each_finding_in_plain_text_and_json() {
     let stdout = String::from_utf8(plain.stdout).unwrap();
     let stderr = String::from_utf8(plain.stderr).unwrap();
     for check in checks {
+        if check["status"] == "error" {
+            let name = check["name"].as_str().unwrap();
+            let detail = check["detail"].as_str().unwrap();
+            let advice = check["advice"].as_str().unwrap();
+            assert!(
+                stderr.contains(&format!(
+                    "berth: {name}: {detail}\nberth: advice: {advice}\n"
+                )),
+                "{stderr}"
+            );
+        }
         let stream = match check["status"].as_str().unwrap() {
             "warning" | "error" => &stderr,
             _ => &stdout,

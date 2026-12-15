@@ -855,12 +855,44 @@ fn the_defaults_lie_under_home() {
     );
 }
 
+// @mara verifies REQ-SETUP-MENU
+// @mara verifies REQ-DRY-RUN
+#[test]
+fn suggested_config_previews_then_saves_once_without_input() {
+    let f = Fixture::new();
+    let config = "config/berth/config.toml";
+    let before = f.snapshot();
+    let dry = f.run(&["install", "--no-codex", "--suggested-config", "--dry-run"]);
+    assert_ok(&dry);
+    assert!(stdout(&dry).contains("suggested hardware settings"));
+    assert!(stdout(&dry).contains("+slots = "));
+    assert_eq!(f.snapshot(), before);
+
+    assert_ok(&f.run(&["install", "--no-codex", "--suggested-config"]));
+    let settings = f.read(config).parse::<toml::Table>().unwrap();
+    assert!(settings["slots"].as_integer().unwrap() > 0);
+    f.write(config, "slots = 1\n# custom\n");
+    let before = f.snapshot();
+    let sync = f.run(&["sync", "--no-codex", "--suggested-config"]);
+    assert_ok(&sync);
+    assert!(stdout(&sync).contains("--suggested-config is not written"));
+    assert_eq!(f.snapshot(), before);
+}
+
+// @mara verifies REQ-CLI-OUTPUT
 #[test]
 fn usage_errors_exit_2_and_change_nothing() {
     let f = Fixture::new();
     let before = f.snapshot();
     for args in [
         vec!["install", "--bogus"],
+        vec!["install", "--json"],
+        vec!["install", "--suggested-config", "--config", "some.toml"],
+        vec!["install", "--agy-profiles=bogus"],
+        vec!["doctor", "--dry-run"],
+        vec!["--exclusive"],
+        vec!["explain"],
+        vec!["status", "extra"],
         vec!["sync", "--agy-profiles=invalid"],
         vec!["uninstall", "--agy-profiles=symlink"],
         vec!["doctor", "--config", "x"],
@@ -884,7 +916,24 @@ fn usage_errors_exit_2_and_change_nothing() {
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(2), "{args:?}");
-        assert!(stderr(&out).starts_with("berth: "), "{args:?}");
+        let error = stderr(&out);
+        assert!(error.starts_with("berth: "), "{args:?}");
+        let example = match args[0] {
+            "--exclusive" => "berth --exclusive cargo bench".into(),
+            "explain" => "berth explain cargo test".into(),
+            "status" => "berth status --json".into(),
+            "doctor" => "berth doctor --plain".into(),
+            name => format!("berth {name} --dry-run"),
+        };
+        assert!(error.contains(&format!("\n  {example}")), "{error}");
+        assert!(error.contains("--help for options."), "{error}");
+        assert!(
+            !error.contains("Paths and agents") && !error.contains("Examples"),
+            "{error}"
+        );
+        if args.contains(&"--suggested-config") {
+            assert!(error.contains("choose one of --config or --suggested-config"));
+        }
     }
     assert_eq!(f.snapshot(), before);
 }
@@ -1234,6 +1283,47 @@ fn sync_links_new_profiles_and_uninstall_keeps_the_shared_file() {
     assert_eq!(f.read(main), original);
 }
 
+// @mara verifies REQ-SETUP-MENU
+// @mara verifies REQ-DRY-RUN
+// @mara verifies REQ-HOOK-SETUP
+#[test]
+fn auto_links_missing_and_broken_profiles_and_updates_existing_files() {
+    let f = Fixture::new();
+    let missing = f.path(&format!("{}/config/hooks.json", f.profile("missing")));
+    let broken = f.path(&format!("{}/config/hooks.json", f.profile("broken")));
+    let separate = format!("{}/config/hooks.json", f.profile("separate"));
+    f.write(&separate, r#"{"other":{"enabled":true}}"#);
+    std::os::unix::fs::symlink("gone.json", &broken).unwrap();
+    let before = f.snapshot();
+    let dry = f.run(&["sync", "--no-codex", "--agy-profiles=auto", "--dry-run"]);
+    assert_ok(&dry);
+    for path in [&missing, &broken, &f.path(&separate)] {
+        assert!(stdout(&dry).contains(path.to_str().unwrap()));
+    }
+    assert_eq!(f.snapshot(), before);
+    assert_eq!(fs::read_link(&broken).unwrap(), Path::new("gone.json"));
+
+    let args = ["sync", "--no-codex", "--agy-profiles=auto"];
+    assert_ok(&f.run(&args));
+    let installed = f.snapshot();
+    let check_profiles = || {
+        for link in [&missing, &broken] {
+            assert_eq!(
+                fs::read_link(link).unwrap(),
+                f.path("gemini/config/hooks.json")
+            );
+            assert!(link.is_file());
+        }
+        assert!(!f.path(&separate).is_symlink());
+        assert_eq!(f.json(&separate)["other"]["enabled"], true);
+        assert_eq!(f.json(&separate)["berth"], berth_agy_entry(&f));
+    };
+    check_profiles();
+    assert_ok(&f.run(&args));
+    check_profiles();
+    assert_eq!(f.snapshot(), installed);
+}
+
 #[test]
 fn symlink_policy_does_not_replace_an_existing_file_or_a_valid_symlink() {
     let f = Fixture::new();
@@ -1244,7 +1334,7 @@ fn symlink_policy_does_not_replace_an_existing_file_or_a_valid_symlink() {
     std::os::unix::fs::symlink(f.path("other.json"), f.path(&b)).unwrap();
     let out = f.run(&["sync", "--no-codex", "--agy-profiles=symlink"]);
     assert_eq!(out.status.code(), Some(1));
-    assert!(stderr(&out).contains("cannot be replaced"));
+    assert!(stderr(&out).contains("cannot be replaced by --agy-profiles=symlink; pass --agy-profiles=separate or --agy-profiles=auto"));
     assert_eq!(f.read(&a), "{\"existing\":{}}\n");
     assert_eq!(f.read(&b), "{}\n");
     assert_eq!(fs::read_link(f.path(&b)).unwrap(), f.path("other.json"));
@@ -1269,6 +1359,7 @@ fn dangling_link_requires_a_repair_decision() {
     assert_eq!(fs::read_link(&file).unwrap(), Path::new("missing.json"));
     let out = f.run(&["sync", "--no-codex", "--agy-profiles=separate"]);
     assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("cannot be replaced by --agy-profiles=separate; pass --agy-profiles=symlink or --agy-profiles=auto"));
     assert_eq!(fs::read_link(&file).unwrap(), Path::new("missing.json"));
     assert_ok(&f.run(&["sync", "--no-codex", "--agy-profiles=symlink"]));
     assert_eq!(
@@ -1603,6 +1694,12 @@ fn terminal_output_uses_the_palette_only_for_human_reports() {
     let f = Fixture::new();
     for args in [
         &["--help"][..],
+        &["status", "--help"],
+        &["explain", "--help"],
+        &["doctor", "--help"],
+        &["install", "--help"],
+        &["sync", "--help"],
+        &["uninstall", "--help"],
         &["status"],
         &["explain", "cargo", "bench"],
         &["doctor", "--no-codex"],
@@ -1624,7 +1721,15 @@ fn terminal_output_uses_the_palette_only_for_human_reports() {
             if no_color {
                 cmd.env("NO_COLOR", "1");
             }
-            terminal(&mut cmd, &[], if args[0] == "doctor" { 1 } else { 0 })
+            terminal(
+                &mut cmd,
+                &[],
+                if args == ["doctor", "--no-codex"] {
+                    1
+                } else {
+                    0
+                },
+            )
         };
         let mut colored = run(false, "xterm", None);
         assert!(colored.contains("\x1b[0m"), "{colored}");
@@ -1636,7 +1741,25 @@ fn terminal_output_uses_the_palette_only_for_human_reports() {
         let plain = run(false, "xterm", Some("--plain"));
         assert!(!plain.contains('\x1b'), "{plain}");
         assert_eq!(plain, run(false, "dumb", None));
-        if args[0] != "--help" {
+        if args.contains(&"--help") {
+            let examples = plain.split_once("Examples").unwrap().1;
+            assert!(
+                examples.contains("  berth ") && !examples.contains("$ "),
+                "{plain}"
+            );
+            if args[0] == "--help" {
+                assert!(!plain.contains("--agy-profiles"));
+                continue;
+            }
+            assert!(examples.contains(&format!("  berth {}", args[0])));
+            let setup = matches!(args[0], "install" | "sync");
+            let report = matches!(args[0], "doctor" | "status" | "explain");
+            assert_eq!(plain.contains("--json"), report, "{plain}");
+            assert_eq!(plain.contains("--dry-run"), !report, "{plain}");
+            for flag in ["--config FILE", "--suggested-config", "--agy-profiles"] {
+                assert_eq!(plain.contains(flag), setup, "{plain}");
+            }
+        } else {
             let json = run(false, "xterm", Some("--json"));
             assert!(serde_json::from_str::<Value>(&json).unwrap().is_object());
         }

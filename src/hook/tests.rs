@@ -549,6 +549,7 @@ fn context_is_long_once_then_one_line() {
 fn subcommands_are_those_of_main() {
     let mut usage: Vec<&str> = crate::USAGE
         .lines()
+        .take_while(|line| *line != "Examples")
         .filter_map(|line| {
             line.trim()
                 .trim_start_matches("usage:")

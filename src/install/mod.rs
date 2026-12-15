@@ -16,20 +16,42 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
-const USAGE: &str = "\
-Setup and diagnosis
-  berth install | sync       Install or update Berth and its hooks
-  berth uninstall            Remove Berth and its registrations
-  berth doctor               Check settings, hooks and resources
-
-Output
-  --dry-run                  Preview setup or removal with file diffs
+// @mara implements REQ-CLI-OUTPUT
+fn help(name: &str, action: Action) -> String {
+    let (description, flags, examples) = match action {
+        Action::Setup => (
+            "Install or update Berth and its agent hooks.",
+            "--dry-run                  Preview changes with file diffs
   --plain                    Print plain text and skip prompts
-  --json                     Print a machine-readable report (doctor only)
-
-Install and sync
   --config FILE              Copy settings if no config exists
-  --agy-profiles POLICY      Choose symlink, separate or skip for T3 profiles
+  --suggested-config         Save hardware settings if no config exists
+  --agy-profiles POLICY      Choose symlink, separate, auto or skip for T3 profiles
+                             auto links missing or broken profiles and updates existing files",
+            format!(
+                "berth {name} --dry-run\n  berth {name} --plain --suggested-config --agy-profiles=auto"
+            ),
+        ),
+        Action::Uninstall => (
+            "Remove Berth and its registrations.",
+            "--dry-run                  Preview removal with file diffs
+  --plain                    Print plain text",
+            "berth uninstall --dry-run\n  berth uninstall".into(),
+        ),
+        Action::Doctor => (
+            "Check settings, hooks and resources without changing them.",
+            "--plain                    Print plain text
+  --json                     Print a machine-readable report",
+            "berth doctor\n  berth doctor --json".into(),
+        ),
+    };
+    format!(
+        "Usage
+  berth {name} [options]
+
+{description}
+
+Options
+  {flags}
 
 Paths and agents
   --bin-dir DIR              Installation directory
@@ -38,7 +60,12 @@ Paths and agents
   --codex-home DIR           Codex home
   --gemini-dir DIR           Antigravity home
   --t3-dir DIR               T3 Code home
-  --no-claude | --no-codex | --no-antigravity   Skip an agent";
+  --no-claude | --no-codex | --no-antigravity   Skip an agent
+
+Examples
+  {examples}"
+    )
+}
 
 /// Output that cannot be written (a closed pipe) is dropped: it must not stop a run halfway.
 macro_rules! out {
@@ -67,6 +94,7 @@ const SIGNATURE: &[u8] = b"berth-executable-signature-1";
 
 #[derive(Clone, Copy, PartialEq)]
 enum Profiles {
+    Auto,
     Ask,
     Symlink,
     Separate,
@@ -80,13 +108,19 @@ enum Action {
     Doctor,
 }
 
+enum ConfigSource {
+    Ask,
+    Suggested,
+    File(PathBuf),
+}
+
 struct Options {
     format: Format,
     profiles: Profiles,
     dry_run: bool,
     bin_dir: PathBuf,
     config_file: PathBuf,
-    config: Option<PathBuf>,
+    config: ConfigSource,
     claude_dir: PathBuf,
     codex_home: PathBuf,
     /// Antigravity's own configuration directory, as `agy --gemini-dir` takes it.
@@ -109,7 +143,7 @@ impl Options {
 
 enum Parsed {
     Run(Options),
-    Help,
+    Help(Format),
 }
 
 pub fn install(args: &[String]) -> ExitCode {
@@ -123,7 +157,7 @@ pub fn sync(args: &[String]) -> ExitCode {
 // @mara implements REQ-DRY-RUN
 // @mara implements REQ-HOOK-SETUP
 fn setup(action: &str, args: &[String]) -> ExitCode {
-    let o = match options(args, Action::Setup) {
+    let o = match options(action, args, Action::Setup) {
         Ok(o) => o,
         Err(code) => return code,
     };
@@ -248,7 +282,7 @@ fn setup(action: &str, args: &[String]) -> ExitCode {
 // @mara implements REQ-DRY-RUN
 // @mara implements REQ-HOOK-SETUP
 pub fn uninstall(args: &[String]) -> ExitCode {
-    let o = match options(args, Action::Uninstall) {
+    let o = match options("uninstall", args, Action::Uninstall) {
         Ok(o) => o,
         Err(code) => return code,
     };
@@ -321,15 +355,20 @@ pub fn uninstall(args: &[String]) -> ExitCode {
     )
 }
 
-fn options(args: &[String], action: Action) -> Result<Options, ExitCode> {
+fn options(name: &str, args: &[String], action: Action) -> Result<Options, ExitCode> {
     match parse(args, action) {
         Ok(Parsed::Run(o)) => Ok(o),
-        Ok(Parsed::Help) => {
-            out!("{USAGE}");
+        Ok(Parsed::Help(format)) => {
+            crate::ui::print_help(&help(name, action), format == Format::Terminal);
             Err(ExitCode::SUCCESS)
         }
         Err(e) => {
-            err!("berth: {e}\n{USAGE}");
+            let example = match action {
+                Action::Doctor => "--plain",
+                Action::Setup => "--dry-run --suggested-config --agy-profiles=auto",
+                Action::Uninstall => "--dry-run",
+            };
+            err!("berth: {e}\n  berth {name} {example}\nRun berth {name} --help for options.");
             Err(ExitCode::from(USAGE_ERROR))
         }
     }
@@ -341,6 +380,7 @@ fn parse(args: &[String], action: Action) -> Result<Parsed, String> {
         (None, None, None, None, None);
     let (mut gemini_dir, mut t3_dir) = (None, None);
     let mut profiles = Profiles::Ask;
+    let mut suggested = false;
     let mut format = None;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -349,7 +389,16 @@ fn parse(args: &[String], action: Action) -> Result<Parsed, String> {
             _ => (arg.as_str(), None),
         };
         let slot: &mut Option<PathBuf> = match name {
-            "-h" | "--help" => return Ok(Parsed::Help),
+            "-h" | "--help" => {
+                let format = format.unwrap_or_else(|| {
+                    if it.any(|a| a == "--plain") {
+                        Format::Plain
+                    } else {
+                        Format::auto()
+                    }
+                });
+                return Ok(Parsed::Help(format));
+            }
             "--plain" | "--json" if inline.is_none() => {
                 if name == "--json" && action != Action::Doctor {
                     return Err("--json is only available for doctor, status and explain".into());
@@ -365,6 +414,9 @@ fn parse(args: &[String], action: Action) -> Result<Parsed, String> {
                     return Err(format!("{name} takes no value"));
                 }
                 match name {
+                    "--dry-run" if action == Action::Doctor => {
+                        return Err("--dry-run is not used with doctor".into());
+                    }
                     "--dry-run" => dry_run = true,
                     "--no-claude" => claude = false,
                     "--no-codex" => codex = false,
@@ -372,12 +424,20 @@ fn parse(args: &[String], action: Action) -> Result<Parsed, String> {
                 }
                 continue;
             }
+            "--suggested-config" if action == Action::Setup => {
+                if inline.is_some() {
+                    return Err("--suggested-config takes no value".into());
+                }
+                suggested = true;
+                continue;
+            }
             "--agy-profiles" if action == Action::Setup => {
                 profiles = match inline.or_else(|| it.next().map(String::as_str)) {
                     Some("symlink") => Profiles::Symlink,
                     Some("separate") => Profiles::Separate,
+                    Some("auto") => Profiles::Auto,
                     Some("skip") => Profiles::Skip,
-                    _ => return Err("--agy-profiles needs symlink, separate or skip".into()),
+                    _ => return Err("--agy-profiles needs symlink, separate, auto or skip".into()),
                 };
                 continue;
             }
@@ -398,6 +458,9 @@ fn parse(args: &[String], action: Action) -> Result<Parsed, String> {
             return Err(format!("{name} needs a value"));
         }
         *slot = Some(PathBuf::from(value));
+    }
+    if suggested && config.is_some() {
+        return Err("choose one of --config or --suggested-config".into());
     }
     let home = env_path("HOME");
     let default = |var: &str, under_home: &str, option: &str| {
@@ -424,7 +487,11 @@ fn parse(args: &[String], action: Action) -> Result<Parsed, String> {
         dry_run,
         bin_dir: abs(bin_dir)?,
         config_file: abs(config_dir)?.join("berth").join("config.toml"),
-        config: config.map(abs).transpose()?,
+        config: match config {
+            Some(path) => ConfigSource::File(abs(path)?),
+            None if suggested => ConfigSource::Suggested,
+            None => ConfigSource::Ask,
+        },
         claude_dir: abs(claude_dir)?,
         codex_home: abs(codex_home)?,
         gemini_dir: abs(gemini_dir)?,
@@ -898,6 +965,7 @@ fn plan_binary_removal(bin: &Path, run: &mut Run) -> Option<FileChange> {
     }
 }
 
+// @mara implements REQ-SETUP-MENU
 fn plan_config(o: &Options, run: &mut Run) -> Result<Option<FileChange>, ExitCode> {
     let path = real_path(&o.config_file);
     let invalid = |text: &str| {
@@ -911,11 +979,17 @@ fn plan_config(o: &Options, run: &mut Run) -> Result<Option<FileChange>, ExitCod
             None
         }
         Ok(Some(text)) => {
-            let note = match (run.terminal, o.config.is_some()) {
-                (true, false) => "",
-                (true, true) => " (--config ignored)",
-                (false, false) => " (exists; install never overwrites it)",
-                (false, true) => " (exists; install never overwrites it; --config is not copied)",
+            let note = match (run.terminal, &o.config) {
+                (true, ConfigSource::Ask) => "",
+                (true, ConfigSource::File(_)) => " (--config ignored)",
+                (true, ConfigSource::Suggested) => " (--suggested-config ignored)",
+                (false, ConfigSource::Ask) => " (exists; install never overwrites it)",
+                (false, ConfigSource::File(_)) => {
+                    " (exists; install never overwrites it; --config is not copied)"
+                }
+                (false, ConfigSource::Suggested) => {
+                    " (exists; install never overwrites it; --suggested-config is not written)"
+                }
             };
             run.say("config", "keep", format!("{}{note}", path.display()));
             if let Some(e) = invalid(&text) {
@@ -930,7 +1004,15 @@ fn plan_config(o: &Options, run: &mut Run) -> Result<Option<FileChange>, ExitCod
             None
         }
         Ok(None) => {
-            let Some(src) = &o.config else {
+            let ConfigSource::File(src) = &o.config else {
+                if matches!(o.config, ConfigSource::Suggested) {
+                    let text = crate::sizing::suggest();
+                    let mut change =
+                        FileChange::new("config", path, None, Some(text.into_bytes()), 0o644);
+                    change.note = "suggested hardware settings".into();
+                    change.show(run);
+                    return Ok(Some(change));
+                }
                 if o.dry_run || o.interactive() {
                     let text = crate::sizing::suggest();
                     run.say("config", "suggest", format!("{}\n{text}", path.display()));
@@ -1641,6 +1723,8 @@ mod tests {
                 "--gemini-dir",
                 "/g",
                 "--t3-dir=/t",
+                "--suggested-config",
+                "--agy-profiles=auto",
                 "--no-codex",
                 "--no-antigravity",
                 "--dry-run",
@@ -1653,6 +1737,17 @@ mod tests {
         assert_eq!(o.config_file, Path::new("/c/berth/config.toml"));
         assert_eq!(o.gemini_dir, Path::new("/g"));
         assert_eq!(o.t3_dir, Path::new("/t"));
+        assert!(matches!(o.config, ConfigSource::Suggested));
+        assert!(o.profiles == Profiles::Auto);
+        assert!(
+            parse(
+                &args(&["--config", "x", "--suggested-config"]),
+                Action::Setup
+            )
+            .is_err()
+        );
+        assert!(parse(&args(&["--suggested-config=yes"]), Action::Setup).is_err());
+        assert!(parse(&args(&["--dry-run"]), Action::Doctor).is_err());
         assert!(o.dry_run && o.claude && !o.codex && !o.antigravity);
         assert!(parse(&args(&["--config", "x"]), Action::Uninstall).is_err());
         assert!(parse(&args(&["--bin-dir"]), Action::Setup).is_err());
@@ -1660,7 +1755,7 @@ mod tests {
         assert!(parse(&args(&["cargo"]), Action::Setup).is_err());
         assert!(matches!(
             parse(&args(&["--help"]), Action::Setup),
-            Ok(Parsed::Help)
+            Ok(Parsed::Help(_))
         ));
     }
 }
