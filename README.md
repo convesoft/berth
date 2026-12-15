@@ -39,7 +39,13 @@ berth explain --json -- cargo test -- --ignored
 ```
 
 `doctor`, `status`, and `explain` accept either `--plain` or `--json`. A JSON report is one
-object on stdout. The format does not change the exit status.
+object on stdout. The format does not change the exit status. In plain text, `doctor` prints
+each repair advice line next to its error, so plain, terminal, and JSON reports give the same
+advice.
+
+Every subcommand has its own `--help` with its valid flags and concrete examples, as in
+`berth install --help`. Run `berth <command> --help` before you script a command. A usage error
+exits 2 and shows an example invocation, except `berth hook`, which always exits 0.
 
 | Command | JSON fields |
 | --- | --- |
@@ -456,16 +462,15 @@ The npm packages target Linux x64 and ARM64 with glibc 2.35+ and Node.js 24+. Us
 user session for cgroup support. Put `~/.local/bin` on your `PATH`. Hooks call the native
 executable at `~/.local/bin/berth` directly, so they keep working if npm clears its cache.
 
-Version `0.0.0` only reserves the package names. Until the first candidate is published, build
-with `cargo build --release --locked` and run `./target/release/berth install`. Once the
-candidate is on `next`, use the following commands on each machine.
+Use the following commands on each machine. Release candidates use
+`@convesoft/berth@next` in place of `@convesoft/berth`.
 
 ```sh
-npx -y @convesoft/berth@next install --dry-run
-npx -y @convesoft/berth@next install
+npx -y @convesoft/berth install --dry-run
+npx -y @convesoft/berth install
 berth doctor
 berth sync --dry-run
-npx -y @convesoft/berth@next sync   # refresh the stable copy from the next channel
+npx -y @convesoft/berth sync   # refresh the installed copy from the latest release
 berth uninstall --dry-run
 ```
 
@@ -480,7 +485,7 @@ Repeating a completed setup with the same binary changes nothing.
 When stdin, stdout, and stderr are terminals, `install` and `sync` offer choices inline.
 Use **↑** and **↓** to move and **Enter** to select. At any prompt, **Esc** or **Ctrl+C**
 cancels the whole plan before Berth writes any changes and exits with status 130.
-For unattended setup use `--plain` with the profile policy and configuration file you want.
+For unattended setup use `--plain` with the profile policy and configuration you want.
 
 | Option | Default |
 | --- | --- |
@@ -491,7 +496,8 @@ For unattended setup use `--plain` with the profile policy and configuration fil
 | `--gemini-dir DIR` | `$GEMINI_HOME`, else `~/.gemini` (where `agy` started by hand reads its hooks) |
 | `--t3-dir DIR` | `$T3CODE_HOME`, else `~/.t3` (T3 Code's home, which holds its Antigravity profiles) |
 | `--config FILE` | `install` and `sync` can copy this file when no machine config exists |
-| `--agy-profiles=symlink\|separate\|skip` | `install` and `sync` ask about each T3 profile that needs changes |
+| `--suggested-config` | `install` and `sync` write suggested hardware settings when no machine config exists. Excludes `--config FILE` |
+| `--agy-profiles=auto\|symlink\|separate\|skip` | `install` and `sync` ask about each T3 profile that needs changes |
 | `--no-claude`, `--no-codex`, `--no-antigravity` | skip a harness |
 
 Setup proceeds in the following order.
@@ -502,7 +508,9 @@ Setup proceeds in the following order.
 2. **Configuration.** Keeps an existing `<config dir>/berth/config.toml` and reports errors
    in it. If the file is absent, setup copies a valid `--config FILE` if supplied. Otherwise
    it shows suggested hardware settings in a dry run and asks before saving them in a terminal.
-   Unattended setup without `--config` leaves the file absent and Berth uses its defaults.
+   Unattended setup can pass `--suggested-config` to write those settings. It never overwrites
+   an existing file and cannot combine with `--config FILE`. Without either option, unattended
+   setup leaves the file absent and Berth uses its defaults.
 3. **Claude Code.** Adds to `settings.json` in the Claude directory the `PreToolUse` group
    `{"matcher": "Bash", "hooks": [{"type": "command", "command": "<bin dir>/berth hook claude",
    "timeout": 10}]}`, or, where a handler that runs `berth hook claude` (from any path) is already
@@ -541,6 +549,8 @@ offers to repair it. Both prompts default to skipping. Profiles already set up n
 
 For unattended setup use one of these options.
 
+- `--agy-profiles=auto` links missing files and broken links to the main file. It updates
+  existing profile files in place and does not replace them.
 - `--agy-profiles=symlink` links missing files and repairs broken links. It leaves independent
   files and valid links in place and reports any that still need an update.
 - `--agy-profiles=separate` creates missing files and updates existing ones, following valid
@@ -657,7 +667,8 @@ loading machine settings for `explain`. A successful explanation returns 0 for a
 ## Sizing
 
 When no machine configuration exists, `berth install --dry-run` shows suggested limits.
-Interactive setup asks before saving them. The hook never resizes the queue. Review the
+Interactive setup asks before saving them, and `--suggested-config` saves them without a
+prompt. The hook never resizes the queue. Review the
 suggestion in the session where you plan to use Berth, since enclosing cgroups can limit it.
 
 - The hard memory budget is at most 75% of physical RAM, capped by ancestor `memory.max`.
