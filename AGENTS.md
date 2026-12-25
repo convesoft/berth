@@ -32,6 +32,9 @@ cargo test --locked -- --skip needs_sccache --skip needs_codex
 - Without a systemd user manager, leave out `needs_user_bus`, `needs_t3code_slice` and
   `needs_sccache`, which all use it.
 - CI installs a pinned sccache and leaves out only `needs_codex`.
+- CI runs `check:assumptions` in the x64 job. To update its tools, change `MARA_VERSION` and
+  `ZBAN_VERSION` in [ci.yml](.github/workflows/ci.yml). After a Mara update, run
+  `mara code update rust` with that version.
 - To gate contracts on the report, run `test` on a clean commit and then these commands.
   Repeat `--id` for more contracts.
 
