@@ -66,11 +66,10 @@ Agent hooks always use their own [JSON protocol](#hook).
 - The command runs unchanged: same arguments, working directory, stdin, stdout and stderr, and
   `berth` exits with the command's exit status (128 + signal number if a signal killed it).
   SIGINT, SIGTERM, SIGHUP and SIGQUIT sent to `berth` reach the command, unless the caller set
-  them to be ignored, as `nohup` does with SIGHUP. `berth` stays the
-  parent of the command and creates no session or process group, so a signal to the process
-  group reaches both. Where it has no slot to hold (`BERTH_BYPASS`, a nested call, an invalid
-  configuration) it replaces itself with the command. Everything `berth` itself prints goes to
-  stderr and starts with `berth:`.
+  them to be ignored, as `nohup` does with SIGHUP. `berth` stays the parent of the command and
+  creates no session or process group, so a signal to the process group reaches both. Where it has
+  no slot to hold (`BERTH_BYPASS`, a nested call, an invalid configuration) it replaces itself
+  with the command. Everything `berth` itself prints goes to stderr and starts with `berth:`.
 - `berth` works in front of any command, not only Cargo and Node ones.
 - To run a program whose name is a `berth` subcommand (`hook`, `status`, `install`, `uninstall`,
   `sync`, `doctor`, `explain`), use `--` before the command, as in `berth -- sync`.
@@ -90,9 +89,10 @@ still held by a live `berth` that runs a command, so a stale or copied value gra
 
 Slots are kernel locks (`flock`) on files in the runtime directory. The kernel releases them when
 the holding process dies, so a killed agent never holds a slot. If only `berth` is killed, its
-command may keep running without a slot, and a measurement does not wait for it. There is no daemon. The lock is on
-a close-on-exec descriptor of `berth` itself, so a daemon that the command leaves behind (the
-sccache server, the Nx daemon) holds no slot. `src/slots.rs` describes the queue.
+command may keep running without a slot, and a measurement does not wait for it. There is no
+daemon. The lock is on a close-on-exec descriptor of `berth` itself, so a daemon that the command
+leaves behind (the sccache server, the Nx daemon) holds no slot. `src/slots.rs` describes the
+queue.
 
 `berth status` shows the slots, who holds each (pid, for how long, the command) and the queue in
 order, including exclusive commands that run or wait. It takes no lock and never waits.

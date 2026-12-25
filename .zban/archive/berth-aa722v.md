@@ -44,7 +44,7 @@ cannot be controlled from outside.
 Proof: `cargo nextest run` passed all 189 tests three times. In separate copies, linked tests
 failed when the command inherited the ticket lock, dead tickets counted as held, limits were
 missing or came after the command, a refused limit stopped the command, Berth changed the slice it
-nests under, signals were not passed on, any of the four signals did not end the wait, and an
+nests under, signals were not passed on, all four signals, or only SIGHUP and SIGQUIT, did not end the wait, and an
 ignored signal was handled. `mara project validate` and `zban check` passed.
 
 Ruled out: linking `default_configuration_nests_under_t3_code`, because it only runs inside
