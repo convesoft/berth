@@ -41,7 +41,7 @@ SIGHUP. Extended two tests to a measurement after a killed holder, and to SIGHUP
 waiting. The case of a signal arriving as the slot is granted has no test, because its timing
 cannot be controlled from outside.
 
-Proof: `cargo nextest run` passed all 189 tests three times. In separate copies, linked tests
+Proof: After merging `main`, `cargo nextest run` passed all 190 tests, with every prerequisite present. In separate copies, linked tests
 failed when the command inherited the ticket lock, dead tickets counted as held, limits were
 missing or came after the command, a refused limit stopped the command, Berth changed the slice it
 nests under, signals were not passed on, all four signals, or only SIGHUP and SIGQUIT, did not end the wait, and an

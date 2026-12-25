@@ -4,9 +4,11 @@
 //! `$XDG_RUNTIME_DIR`, short enough for the server's socket) and cache directory, and stops the
 //! sccache servers and slices it started.
 
+mod common;
+
+use common::require_user_bus;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -226,22 +228,14 @@ fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
-/// Whether the user bus accepts connections and sccache is installed; the tests that need both
-/// say so and pass where they are missing.
-fn prerequisites() -> bool {
-    let bus = std::env::var("DBUS_SESSION_BUS_ADDRESS")
-        .ok()
-        .and_then(|a| a.strip_prefix("unix:path=").map(PathBuf::from))
-        .unwrap_or_else(|| runtime_dir().join("bus"));
-    if UnixStream::connect(bus).is_err() {
-        eprintln!("skipped: the user bus is unreachable");
-        return false;
-    }
-    if Command::new("sccache").arg("--version").output().is_err() {
-        eprintln!("skipped: sccache is not installed");
-        return false;
-    }
-    true
+fn require_sccache() {
+    assert!(
+        Command::new("sccache")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success()),
+        "this test needs sccache on PATH"
+    );
 }
 
 /// A script called `rustc` that logs the cgroup and the wrapper of every compile and runs the
@@ -270,191 +264,192 @@ fn logging_rustc(s: &Sandbox) -> (PathBuf, PathBuf) {
     (script, log)
 }
 
-#[test]
-fn worktrees_share_dependency_entries_and_rustc_runs_in_the_command_scope() {
-    if !prerequisites() {
-        return;
-    }
-    let s = Sandbox::new("share");
-    let (main, second) = s.worktrees();
-    let (rustc, log) = logging_rustc(&s);
-    let build = |dir: &Path| {
-        let mut command = s.berth(dir, &["cargo", "build", "-q"]);
-        let out = command.env("RUSTC", &rustc).output().unwrap();
-        assert!(out.status.success(), "{}", stderr(&out));
-        assert_eq!(stderr(&out), "", "berth or the build complained");
-    };
+/// Skip with a filter on `needs_sccache`; see AGENTS.md.
+mod needs_sccache {
+    use super::*;
 
-    build(&main);
-    assert_eq!(s.stats("shop"), (0, 2), "both crates are new");
-    build(&second);
-    // The dependency compiles in its own directory with the same arguments, a hit; the
-    // worktree's own crate compiles in the worktree, which is part of the key, a miss.
-    assert_eq!(s.stats("shop"), (1, 3));
+    #[test]
+    fn worktrees_share_dependency_entries_and_rustc_runs_in_the_command_scope() {
+        require_user_bus();
+        require_sccache();
+        let s = Sandbox::new("share");
+        let (main, second) = s.worktrees();
+        let (rustc, log) = logging_rustc(&s);
+        let build = |dir: &Path| {
+            let mut command = s.berth(dir, &["cargo", "build", "-q"]);
+            let out = command.env("RUSTC", &rustc).output().unwrap();
+            assert!(out.status.success(), "{}", stderr(&out));
+            assert_eq!(stderr(&out), "", "berth or the build complained");
+        };
 
-    let wrapper = s.wrapper("shop");
-    let slice = format!("/{0}.slice/{0}-shop.slice/berth-", s.slice);
-    let lines = fs::read_to_string(&log).unwrap();
-    assert!(lines.lines().count() >= 4, "{lines}");
-    for line in lines.lines() {
-        let (cgroup, rustc_wrapper) = line.split_once(' ').unwrap();
+        build(&main);
+        assert_eq!(s.stats("shop"), (0, 2), "both crates are new");
+        build(&second);
+        // The dependency compiles in its own directory with the same arguments, a hit; the
+        // worktree's own crate compiles in the worktree, which is part of the key, a miss.
+        assert_eq!(s.stats("shop"), (1, 3));
+
+        let wrapper = s.wrapper("shop");
+        let slice = format!("/{0}.slice/{0}-shop.slice/berth-", s.slice);
+        let lines = fs::read_to_string(&log).unwrap();
+        assert!(lines.lines().count() >= 4, "{lines}");
+        for line in lines.lines() {
+            let (cgroup, rustc_wrapper) = line.split_once(' ').unwrap();
+            assert!(
+                cgroup.contains(&slice) && cgroup.ends_with(".scope"),
+                "{line}"
+            );
+            assert_eq!(Path::new(rustc_wrapper), wrapper, "{line}");
+        }
+
+        // The server lives in the project's slice too, and holds no slot.
+        let pid = s.server_pid(&s.socket("shop")).expect("a running server");
+        let cgroup = fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
+        assert!(cgroup.contains(&slice), "{cgroup}");
+        let status = s.run(&main, &["status"]);
         assert!(
-            cgroup.contains(&slice) && cgroup.ends_with(".scope"),
-            "{line}"
+            stdout(&status).contains("0 of 4 in use"),
+            "{}",
+            stdout(&status)
         );
-        assert_eq!(Path::new(rustc_wrapper), wrapper, "{line}");
-    }
 
-    // The server lives in the project's slice too, and holds no slot.
-    let pid = s.server_pid(&s.socket("shop")).expect("a running server");
-    let cgroup = fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
-    assert!(cgroup.contains(&slice), "{cgroup}");
-    let status = s.run(&main, &["status"]);
-    assert!(
-        stdout(&status).contains("0 of 4 in use"),
-        "{}",
-        stdout(&status)
-    );
-
-    // A server that has gone away is started again by the next compile, from the scope of
-    // the command that compiles.
-    let script = format!(
-        "SCCACHE_SERVER_UDS={} sccache --stop-server >/dev/null && cargo clean -q && \
+        // A server that has gone away is started again by the next compile, from the scope of
+        // the command that compiles.
+        let script = format!(
+            "SCCACHE_SERVER_UDS={} sccache --stop-server >/dev/null && cargo clean -q && \
          cargo build -q && cat /proc/self/cgroup",
-        s.socket("shop").display()
-    );
-    let out = s
-        .berth(&second, &["sh", "-c", &script])
-        .env("RUSTC", &rustc)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{}", stderr(&out));
-    assert_eq!(
-        s.stats("shop"),
-        (2, 0),
-        "a new server, and both crates are known"
-    );
-    let pid = s.server_pid(&s.socket("shop")).expect("a restarted server");
-    let cgroup = fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
-    assert_eq!(cgroup, stdout(&out));
-}
-
-// @mara verifies REQ-NO-CACHE
-#[test]
-fn no_cache_runs_without_caches_but_queued_and_in_a_scope() {
-    if !prerequisites() {
-        return;
-    }
-    let s = Sandbox::new("nocache");
-    let (main, _) = s.worktrees();
-    let show = r#"echo "${RUSTC_WRAPPER-none} ${BERTH_NO_CACHE-none} ${NX_SKIP_NX_CACHE-none} ${BERTH_SLOT:+slot}"; cat /proc/self/cgroup"#;
-    let wrapper = s.wrapper("shop").display().to_string();
-
-    let cached = s.run(&main, &["sh", "-c", show]);
-    assert_eq!(stderr(&cached), "");
-    assert!(
-        stdout(&cached).starts_with(&format!("{wrapper} none none slot\n")),
-        "{}",
-        stdout(&cached)
-    );
-
-    let scope = format!("/{0}.slice/{0}-shop.slice/berth-", s.slice);
-    let flag = s.run(&main, &["--no-cache", "sh", "-c", show]);
-    let variable = s
-        .berth(&main, &["sh", "-c", show])
-        .env("BERTH_NO_CACHE", "1")
-        .output()
-        .unwrap();
-    // A nested call below a command with caches really runs without them.
-    let nested_script = format!(
-        "{} --no-cache sh -c '{}'",
-        env!("CARGO_BIN_EXE_berth"),
-        show.replace('\'', r"'\''")
-    );
-    let nested = s.run(&main, &["sh", "-c", &nested_script]);
-    for out in [flag, variable, nested] {
-        assert_eq!(stderr(&out), "");
-        let text = stdout(&out);
-        assert!(text.starts_with("none 1 true slot\n"), "{text}");
-        assert!(text.contains(&scope), "{text}");
-    }
-
-    // Nothing is read from or written to the cache.
-    let build = |args: &[&str]| {
-        let out = s.run(&main, args);
+            s.socket("shop").display()
+        );
+        let out = s
+            .berth(&second, &["sh", "-c", &script])
+            .env("RUSTC", &rustc)
+            .output()
+            .unwrap();
         assert!(out.status.success(), "{}", stderr(&out));
-    };
-    build(&["cargo", "build", "-q"]);
-    let before = s.stats("shop");
-    build(&["cargo", "clean", "-q"]);
-    build(&["--no-cache", "cargo", "build", "-q"]);
-    assert_eq!(s.stats("shop"), before);
-}
-
-#[test]
-fn a_cache_that_cannot_start_costs_one_line() {
-    if !prerequisites() {
-        return;
+        assert_eq!(
+            s.stats("shop"),
+            (2, 0),
+            "a new server, and both crates are known"
+        );
+        let pid = s.server_pid(&s.socket("shop")).expect("a restarted server");
+        let cgroup = fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
+        assert_eq!(cgroup, stdout(&out));
     }
-    let s = Sandbox::new("broken");
-    let repo = s.dir.join("plain");
-    fs::create_dir_all(&repo).unwrap();
-    let bin = s.dir.join("fake-bin");
-    fs::create_dir_all(&bin).unwrap();
-    let fake = bin.join("sccache");
-    fs::write(
-        &fake,
-        "#!/bin/sh\necho 'sccache: error: Server startup failed: refused' >&2\nexit 2\n",
-    )
-    .unwrap();
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
-    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-    let out = s
-        .berth(&repo, &["sh", "-c", "echo ${RUSTC_WRAPPER-none}; exit 3"])
-        .env("PATH", &path)
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(3));
-    assert_eq!(stdout(&out), "none\n");
-    assert_eq!(
-        stderr(&out),
-        "berth: running without sccache: sccache: error: Server startup failed: refused\n"
-    );
-}
 
-#[test]
-fn foreign_wrappers_stay_and_a_disabled_cache_sets_none() {
-    if !prerequisites() {
-        return;
+    // @mara verifies REQ-NO-CACHE
+    #[test]
+    fn no_cache_runs_without_caches_but_queued_and_in_a_scope() {
+        require_user_bus();
+        require_sccache();
+        let s = Sandbox::new("nocache");
+        let (main, _) = s.worktrees();
+        let show = r#"echo "${RUSTC_WRAPPER-none} ${BERTH_NO_CACHE-none} ${NX_SKIP_NX_CACHE-none} ${BERTH_SLOT:+slot}"; cat /proc/self/cgroup"#;
+        let wrapper = s.wrapper("shop").display().to_string();
+
+        let cached = s.run(&main, &["sh", "-c", show]);
+        assert_eq!(stderr(&cached), "");
+        assert!(
+            stdout(&cached).starts_with(&format!("{wrapper} none none slot\n")),
+            "{}",
+            stdout(&cached)
+        );
+
+        let scope = format!("/{0}.slice/{0}-shop.slice/berth-", s.slice);
+        let flag = s.run(&main, &["--no-cache", "sh", "-c", show]);
+        let variable = s
+            .berth(&main, &["sh", "-c", show])
+            .env("BERTH_NO_CACHE", "1")
+            .output()
+            .unwrap();
+        // A nested call below a command with caches really runs without them.
+        let nested_script = format!(
+            "{} --no-cache sh -c '{}'",
+            env!("CARGO_BIN_EXE_berth"),
+            show.replace('\'', r"'\''")
+        );
+        let nested = s.run(&main, &["sh", "-c", &nested_script]);
+        for out in [flag, variable, nested] {
+            assert_eq!(stderr(&out), "");
+            let text = stdout(&out);
+            assert!(text.starts_with("none 1 true slot\n"), "{text}");
+            assert!(text.contains(&scope), "{text}");
+        }
+
+        // Nothing is read from or written to the cache.
+        let build = |args: &[&str]| {
+            let out = s.run(&main, args);
+            assert!(out.status.success(), "{}", stderr(&out));
+        };
+        build(&["cargo", "build", "-q"]);
+        let before = s.stats("shop");
+        build(&["cargo", "clean", "-q"]);
+        build(&["--no-cache", "cargo", "build", "-q"]);
+        assert_eq!(s.stats("shop"), before);
     }
-    let s = Sandbox::new("foreign");
-    let repo = s.dir.join("plain");
-    fs::create_dir_all(&repo).unwrap();
-    let show = ["sh", "-c", "echo ${RUSTC_WRAPPER-none}"];
-    let out = s
-        .berth(&repo, &show)
-        .env("RUSTC_WRAPPER", "/opt/mine/wrap")
-        .output()
-        .unwrap();
-    assert_eq!(stdout(&out), "/opt/mine/wrap\n");
 
-    fs::write(
-        s.dir.join("config.toml"),
-        format!(
-            "slice = \"{}\"\nnest_under = []\n[cache]\nsccache = false\n",
-            s.slice
-        ),
-    )
-    .unwrap();
-    // A wrapper of berth's inherited from another command is not this command's.
-    let out = s
-        .berth(&repo, &show)
-        .env("RUSTC_WRAPPER", "/run/elsewhere/sccache/x/berth-rustc")
-        .output()
+    #[test]
+    fn a_cache_that_cannot_start_costs_one_line() {
+        require_user_bus();
+        require_sccache();
+        let s = Sandbox::new("broken");
+        let repo = s.dir.join("plain");
+        fs::create_dir_all(&repo).unwrap();
+        let bin = s.dir.join("fake-bin");
+        fs::create_dir_all(&bin).unwrap();
+        let fake = bin.join("sccache");
+        fs::write(
+            &fake,
+            "#!/bin/sh\necho 'sccache: error: Server startup failed: refused' >&2\nexit 2\n",
+        )
         .unwrap();
-    assert_eq!(stderr(&out), "");
-    assert_eq!(stdout(&out), "none\n");
-    assert!(!s.runtime.join("sccache").exists());
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        let out = s
+            .berth(&repo, &["sh", "-c", "echo ${RUSTC_WRAPPER-none}; exit 3"])
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(3));
+        assert_eq!(stdout(&out), "none\n");
+        assert_eq!(
+            stderr(&out),
+            "berth: running without sccache: sccache: error: Server startup failed: refused\n"
+        );
+    }
+
+    #[test]
+    fn foreign_wrappers_stay_and_a_disabled_cache_sets_none() {
+        require_user_bus();
+        require_sccache();
+        let s = Sandbox::new("foreign");
+        let repo = s.dir.join("plain");
+        fs::create_dir_all(&repo).unwrap();
+        let show = ["sh", "-c", "echo ${RUSTC_WRAPPER-none}"];
+        let out = s
+            .berth(&repo, &show)
+            .env("RUSTC_WRAPPER", "/opt/mine/wrap")
+            .output()
+            .unwrap();
+        assert_eq!(stdout(&out), "/opt/mine/wrap\n");
+
+        fs::write(
+            s.dir.join("config.toml"),
+            format!(
+                "slice = \"{}\"\nnest_under = []\n[cache]\nsccache = false\n",
+                s.slice
+            ),
+        )
+        .unwrap();
+        // A wrapper of berth's inherited from another command is not this command's.
+        let out = s
+            .berth(&repo, &show)
+            .env("RUSTC_WRAPPER", "/run/elsewhere/sccache/x/berth-rustc")
+            .output()
+            .unwrap();
+        assert_eq!(stderr(&out), "");
+        assert_eq!(stdout(&out), "none\n");
+        assert!(!s.runtime.join("sccache").exists());
+    }
 }
 
 /// The wrapper, as cargo runs it, runs rustc itself whenever sccache cannot be used.

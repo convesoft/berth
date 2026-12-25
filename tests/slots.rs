@@ -2,6 +2,9 @@
 //! commands. Every test has its own runtime directory, configuration and slice name, and asserts
 //! on order and state rather than on timings, since other work loads the machine meanwhile.
 
+mod common;
+
+use common::require_user_bus;
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
@@ -268,71 +271,6 @@ fn at_most_slots_commands_run_at_once() {
     assert_eq!(most, 2, "{log:?}");
 }
 
-// @mara verifies REQ-QUEUE-ORDER
-#[test]
-fn waiters_start_in_arrival_order_and_print_their_position_when_it_changes() {
-    let mut env = Env::new("slots = 1\nwait_shared_secs = 120\n");
-    env.spawn_holder("h", &[]);
-    env.wait_started("h");
-    let names = ["a", "b", "c", "d"];
-    for (i, name) in names.iter().enumerate() {
-        env.spawn_holder(name, &[]);
-        env.wait_stderr(name, &format!("position {} in the queue", i + 1));
-    }
-    env.release("h");
-    for (i, name) in names.iter().enumerate() {
-        env.wait_started(name);
-        // The waiters behind have moved up by one: each says so once.
-        for (j, behind) in names.iter().enumerate().skip(i + 1) {
-            env.wait_stderr(behind, &format!("position {} in the queue", j - i));
-        }
-        env.release(name);
-    }
-    for name in names {
-        assert!(env.wait_exit(name).success());
-    }
-    let starts: Vec<String> = env
-        .log()
-        .into_iter()
-        .filter(|l| l.starts_with("start"))
-        .collect();
-    assert_eq!(
-        starts,
-        ["start h", "start a", "start b", "start c", "start d"]
-    );
-    let d = env.stderr("d");
-    let expected: Vec<String> = (1..=4)
-        .rev()
-        .map(|p| format!("berth: waiting for a slot, position {p} in the queue"))
-        .collect();
-    assert_eq!(stderr_lines(&d), expected, "stderr of d: {d}");
-}
-
-// @mara verifies REQ-NESTED-SLOT
-#[test]
-fn nested_call_runs_at_once_in_the_outer_slot() {
-    let env = Env::new("slots = 1\nwait_shared_secs = 120\n");
-    let out = env.output(&[
-        "sh",
-        "-c",
-        r#"berth_slot=$BERTH_SLOT; "$0" sh -c 'echo inner "$BERTH_SLOT"'; "$0" -x true; echo "$berth_slot" > outer.slot"#,
-        BERTH,
-    ]);
-    let stderr = text(&out.stderr);
-    assert!(out.status.success(), "{stderr}");
-    let slot = env.read("outer.slot").trim().to_string();
-    assert!(slot.contains('-'), "BERTH_SLOT of the command: {slot:?}");
-    assert_eq!(text(&out.stdout), format!("inner {slot}\n"));
-    assert_eq!(
-        stderr_lines(&stderr),
-        [format!(
-            "berth: inside the shared slot of berth pid {}: running, but not exclusively",
-            slot.split('-').nth(1).unwrap()
-        )],
-        "{stderr}"
-    );
-}
-
 // @mara verifies REQ-NESTED-SLOT
 #[test]
 fn stale_or_forged_slot_names_grant_nothing() {
@@ -484,27 +422,6 @@ fn exclusive_command_gives_up_after_its_wait_limit_without_running() {
 
 // @mara verifies REQ-SLOT-RELEASE
 #[test]
-fn killed_holder_frees_its_slot() {
-    let mut env = Env::new("slots = 1\nwait_shared_secs = 120\n");
-    let pid = env.spawn_holder("h", &[]);
-    env.wait_started("h");
-    env.spawn_logger("w", &[]);
-    env.wait_stderr("w", "position 1 in the queue");
-    kill(pid, libc::SIGKILL);
-    assert!(env.wait_exit("w").success());
-    // The command of the killed berth still runs, but holds no slot.
-    assert!(!env.logged("end h"));
-    for args in [&["true"][..], &["-x", "true"]] {
-        let out = env.output(args);
-        assert!(out.status.success());
-        assert_eq!(text(&out.stderr), "");
-    }
-    assert!(!env.logged("end h"));
-    env.release("h");
-}
-
-// @mara verifies REQ-SLOT-RELEASE
-#[test]
 fn killed_waiter_leaves_the_queue() {
     let mut env = Env::new("slots = 1\nwait_shared_secs = 120\n");
     env.spawn_holder("h", &[]);
@@ -518,29 +435,6 @@ fn killed_waiter_leaves_the_queue() {
     env.release("h");
     assert!(env.wait_exit("b").success());
     assert!(!env.logged("start a"));
-}
-
-// @mara verifies REQ-SLOT-RELEASE
-#[test]
-fn daemon_left_behind_by_the_command_holds_no_slot() {
-    let env = Env::new("slots = 1\nwait_shared_secs = 120\n");
-    let script = format!(
-        "({}) </dev/null >/dev/null 2>&1 & echo $! > daemon.pid",
-        gate_loop("gate.daemon")
-    );
-    let out = env.output(&["sh", "-c", &script]);
-    assert!(out.status.success());
-    let daemon = env.read("daemon.pid").trim().to_string();
-    let fds = fs::read_dir(format!("/proc/{daemon}/fd")).expect("the daemon runs");
-    let run = env.path("run");
-    for fd in fds {
-        let target = fs::read_link(fd.unwrap().path()).unwrap_or_default();
-        assert!(!target.starts_with(&run), "the daemon has {target:?} open");
-    }
-    let out = env.output(&["sh", "-c", "echo second"]);
-    assert_eq!(text(&out.stdout), "second\n");
-    assert_eq!(text(&out.stderr), "");
-    env.release("daemon");
 }
 
 fn read_only(path: &Path) {
@@ -558,77 +452,12 @@ fn make_runtime_read_only(env: &Env) {
     read_only(&env.path("run"));
 }
 
-fn running_as_root() -> bool {
-    unsafe { libc::geteuid() == 0 }
-}
-
-// @mara verifies REQ-QUEUE-FAILURE
-#[test]
-fn unusable_runtime_directory_fails_open_for_shared_and_refuses_exclusive() {
-    if running_as_root() {
-        return;
-    }
-    let env = Env::new("slots = 1\n");
-    // The queue's directories read-only, with its files writable and then also read-only (as
-    // in the Codex sandbox, where the lock file still opens read-only and locks), and a runtime
-    // directory that cannot be created.
-    let not_a_directory = env.path("config.toml").join("run");
-    for (round, runtime) in [env.path("run"), env.path("run"), not_a_directory]
-        .into_iter()
-        .enumerate()
-    {
-        if round == 0 {
-            assert!(env.output(&["true"]).status.success());
-            read_only(&env.slots_dir());
-            read_only(&env.path("run"));
-        } else if round == 1 {
-            make_runtime_read_only(&env);
-        }
-        let out = env
-            .berth(&["sh", "-c", "echo ran"])
-            .env("BERTH_RUNTIME_DIR", &runtime)
-            .output()
-            .unwrap();
-        let stderr = text(&out.stderr);
-        assert!(out.status.success(), "{stderr}");
-        assert_eq!(text(&out.stdout), "ran\n");
-        let lines = stderr_lines(&stderr);
-        assert_eq!(lines.len(), 1, "{stderr}");
-        assert!(lines[0].ends_with("; running without a slot"), "{stderr}");
-        assert_eq!(stderr.lines().count(), 1, "{stderr}");
-
-        let out = env
-            .berth(&["-x", "sh", "-c", "echo ran"])
-            .env("BERTH_RUNTIME_DIR", &runtime)
-            .output()
-            .unwrap();
-        let stderr = text(&out.stderr);
-        assert_eq!(out.status.code(), Some(75), "{stderr}");
-        assert_eq!(text(&out.stdout), "");
-        assert!(
-            stderr.ends_with("; an exclusive command does not run unguarded\n"),
-            "{stderr}"
-        );
-    }
-}
-
-#[test]
-fn nested_call_is_recognised_in_a_read_only_runtime_directory() {
-    if running_as_root() {
-        return;
-    }
-    let mut env = Env::new("slots = 1\n");
-    let script = format!(
-        r#"echo start o >> log; {}; "$0" sh -c 'echo inner >> log'"#,
-        gate_loop("gate.o")
+fn require_non_root() {
+    assert_ne!(
+        unsafe { libc::geteuid() },
+        0,
+        "this test needs a user other than root"
     );
-    env.spawn("o", &["sh", "-c", &script, BERTH]);
-    env.wait_started("o");
-    make_runtime_read_only(&env);
-    env.release("o");
-    assert!(env.wait_exit("o").success());
-    assert!(env.logged("inner"));
-    assert_eq!(env.stderr("o"), "");
 }
 
 // @mara verifies REQ-QUEUE-FAILURE
@@ -676,66 +505,6 @@ fn bypass_runs_directly_without_queue_or_messages() {
     assert!(out.status.success());
     assert_eq!(text(&out.stderr), "");
     env.release("h");
-}
-
-// @mara verifies REQ-COMMAND
-#[test]
-fn exit_status_and_death_by_signal_pass_through() {
-    let env = Env::new("");
-    for (script, code) in [
-        ("exit 0", 0),
-        ("exit 7", 7),
-        ("exit 255", 255),
-        ("kill -TERM $$", 128 + 15),
-        ("kill -KILL $$", 128 + 9),
-    ] {
-        let out = env.output(&["sh", "-c", script]);
-        assert_eq!(out.status.code(), Some(code), "{script}");
-    }
-    let out = env.output(&["/nonexistent/command"]);
-    assert_eq!(out.status.code(), Some(127));
-    assert!(text(&out.stderr).starts_with("berth: cannot run /nonexistent/command: "));
-}
-
-// @mara verifies REQ-COMMAND
-#[test]
-fn stdin_stdout_stderr_arguments_and_directory_pass_through() {
-    let env = Env::new("");
-    let mut child = env
-        .berth(&["cat"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(b"hello\nworld\n")
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(out.status.success());
-    assert_eq!(text(&out.stdout), "hello\nworld\n");
-
-    let out = env.output(&[
-        "sh",
-        "-c",
-        r#"printf '[%s]' "$@"; echo; pwd; echo oops >&2"#,
-        "sh",
-        "a b",
-        "",
-        "--json",
-        "--plain",
-        "-x",
-        "--",
-    ]);
-    assert!(out.status.success());
-    let here = env.dir.canonicalize().unwrap();
-    assert_eq!(
-        text(&out.stdout),
-        format!("[a b][][--json][--plain][-x][--]\n{}\n", here.display())
-    );
-    assert_eq!(text(&out.stderr), "oops\n");
 }
 
 // @mara verifies REQ-SIGNALS
@@ -928,4 +697,257 @@ fn status_distinguishes_an_unavailable_queue_from_an_empty_queue() {
     let report: serde_json::Value = serde_json::from_slice(&unreadable.stdout).unwrap();
     assert!(report["error"].as_str().unwrap().contains("cannot read"));
     assert!(text(&unreadable.stderr).starts_with("berth:"));
+}
+
+/// These check all of berth's stderr, where it reports a missing scope. Skip with a filter on
+/// `needs_user_bus`; see AGENTS.md.
+mod needs_user_bus {
+    use super::*;
+
+    // @mara verifies REQ-QUEUE-ORDER
+    #[test]
+    fn waiters_start_in_arrival_order_and_print_their_position_when_it_changes() {
+        require_user_bus();
+        let mut env = Env::new("slots = 1\nwait_shared_secs = 120\n");
+        env.spawn_holder("h", &[]);
+        env.wait_started("h");
+        let names = ["a", "b", "c", "d"];
+        for (i, name) in names.iter().enumerate() {
+            env.spawn_holder(name, &[]);
+            env.wait_stderr(name, &format!("position {} in the queue", i + 1));
+        }
+        env.release("h");
+        for (i, name) in names.iter().enumerate() {
+            env.wait_started(name);
+            // The waiters behind have moved up by one: each says so once.
+            for (j, behind) in names.iter().enumerate().skip(i + 1) {
+                env.wait_stderr(behind, &format!("position {} in the queue", j - i));
+            }
+            env.release(name);
+        }
+        for name in names {
+            assert!(env.wait_exit(name).success());
+        }
+        let starts: Vec<String> = env
+            .log()
+            .into_iter()
+            .filter(|l| l.starts_with("start"))
+            .collect();
+        assert_eq!(
+            starts,
+            ["start h", "start a", "start b", "start c", "start d"]
+        );
+        let d = env.stderr("d");
+        let expected: Vec<String> = (1..=4)
+            .rev()
+            .map(|p| format!("berth: waiting for a slot, position {p} in the queue"))
+            .collect();
+        assert_eq!(stderr_lines(&d), expected, "stderr of d: {d}");
+    }
+
+    // @mara verifies REQ-NESTED-SLOT
+    #[test]
+    fn nested_call_runs_at_once_in_the_outer_slot() {
+        require_user_bus();
+        let env = Env::new("slots = 1\nwait_shared_secs = 120\n");
+        let out = env.output(&[
+        "sh",
+        "-c",
+        r#"berth_slot=$BERTH_SLOT; "$0" sh -c 'echo inner "$BERTH_SLOT"'; "$0" -x true; echo "$berth_slot" > outer.slot"#,
+        BERTH,
+    ]);
+        let stderr = text(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        let slot = env.read("outer.slot").trim().to_string();
+        assert!(slot.contains('-'), "BERTH_SLOT of the command: {slot:?}");
+        assert_eq!(text(&out.stdout), format!("inner {slot}\n"));
+        assert_eq!(
+            stderr_lines(&stderr),
+            [format!(
+                "berth: inside the shared slot of berth pid {}: running, but not exclusively",
+                slot.split('-').nth(1).unwrap()
+            )],
+            "{stderr}"
+        );
+    }
+
+    // @mara verifies REQ-SLOT-RELEASE
+    #[test]
+    fn killed_holder_frees_its_slot() {
+        require_user_bus();
+        let mut env = Env::new("slots = 1\nwait_shared_secs = 120\n");
+        let pid = env.spawn_holder("h", &[]);
+        env.wait_started("h");
+        env.spawn_logger("w", &[]);
+        env.wait_stderr("w", "position 1 in the queue");
+        kill(pid, libc::SIGKILL);
+        assert!(env.wait_exit("w").success());
+        // The command of the killed berth still runs, but holds no slot.
+        assert!(!env.logged("end h"));
+        for args in [&["true"][..], &["-x", "true"]] {
+            let out = env.output(args);
+            assert!(out.status.success());
+            assert_eq!(text(&out.stderr), "");
+        }
+        assert!(!env.logged("end h"));
+        env.release("h");
+    }
+
+    // @mara verifies REQ-SLOT-RELEASE
+    #[test]
+    fn daemon_left_behind_by_the_command_holds_no_slot() {
+        require_user_bus();
+        let env = Env::new("slots = 1\nwait_shared_secs = 120\n");
+        let script = format!(
+            "({}) </dev/null >/dev/null 2>&1 & echo $! > daemon.pid",
+            gate_loop("gate.daemon")
+        );
+        let out = env.output(&["sh", "-c", &script]);
+        assert!(out.status.success());
+        let daemon = env.read("daemon.pid").trim().to_string();
+        let fds = fs::read_dir(format!("/proc/{daemon}/fd")).expect("the daemon runs");
+        let run = env.path("run");
+        for fd in fds {
+            let target = fs::read_link(fd.unwrap().path()).unwrap_or_default();
+            assert!(!target.starts_with(&run), "the daemon has {target:?} open");
+        }
+        let out = env.output(&["sh", "-c", "echo second"]);
+        assert_eq!(text(&out.stdout), "second\n");
+        assert_eq!(text(&out.stderr), "");
+        env.release("daemon");
+    }
+
+    // @mara verifies REQ-COMMAND
+    #[test]
+    fn exit_status_and_death_by_signal_pass_through() {
+        require_user_bus();
+        let env = Env::new("");
+        for (script, code) in [
+            ("exit 0", 0),
+            ("exit 7", 7),
+            ("exit 255", 255),
+            ("kill -TERM $$", 128 + 15),
+            ("kill -KILL $$", 128 + 9),
+        ] {
+            let out = env.output(&["sh", "-c", script]);
+            assert_eq!(out.status.code(), Some(code), "{script}");
+        }
+        let out = env.output(&["/nonexistent/command"]);
+        assert_eq!(out.status.code(), Some(127));
+        assert!(text(&out.stderr).starts_with("berth: cannot run /nonexistent/command: "));
+    }
+
+    // @mara verifies REQ-COMMAND
+    #[test]
+    fn stdin_stdout_stderr_arguments_and_directory_pass_through() {
+        require_user_bus();
+        let env = Env::new("");
+        let mut child = env
+            .berth(&["cat"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"hello\nworld\n")
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(text(&out.stdout), "hello\nworld\n");
+
+        let out = env.output(&[
+            "sh",
+            "-c",
+            r#"printf '[%s]' "$@"; echo; pwd; echo oops >&2"#,
+            "sh",
+            "a b",
+            "",
+            "--json",
+            "--plain",
+            "-x",
+            "--",
+        ]);
+        assert!(out.status.success());
+        let here = env.dir.canonicalize().unwrap();
+        assert_eq!(
+            text(&out.stdout),
+            format!("[a b][][--json][--plain][-x][--]\n{}\n", here.display())
+        );
+        assert_eq!(text(&out.stderr), "oops\n");
+    }
+
+    /// Root ignores file permissions. Skip with a filter on `needs_non_root`; see AGENTS.md.
+    mod needs_non_root {
+        use super::*;
+
+        // @mara verifies REQ-QUEUE-FAILURE
+        #[test]
+        fn unusable_runtime_directory_fails_open_for_shared_and_refuses_exclusive() {
+            require_user_bus();
+            require_non_root();
+            let env = Env::new("slots = 1\n");
+            // The queue's directories read-only, with its files writable and then also read-only (as
+            // in the Codex sandbox, where the lock file still opens read-only and locks), and a runtime
+            // directory that cannot be created.
+            let not_a_directory = env.path("config.toml").join("run");
+            for (round, runtime) in [env.path("run"), env.path("run"), not_a_directory]
+                .into_iter()
+                .enumerate()
+            {
+                if round == 0 {
+                    assert!(env.output(&["true"]).status.success());
+                    read_only(&env.slots_dir());
+                    read_only(&env.path("run"));
+                } else if round == 1 {
+                    make_runtime_read_only(&env);
+                }
+                let out = env
+                    .berth(&["sh", "-c", "echo ran"])
+                    .env("BERTH_RUNTIME_DIR", &runtime)
+                    .output()
+                    .unwrap();
+                let stderr = text(&out.stderr);
+                assert!(out.status.success(), "{stderr}");
+                assert_eq!(text(&out.stdout), "ran\n");
+                let lines = stderr_lines(&stderr);
+                assert_eq!(lines.len(), 1, "{stderr}");
+                assert!(lines[0].ends_with("; running without a slot"), "{stderr}");
+                assert_eq!(stderr.lines().count(), 1, "{stderr}");
+
+                let out = env
+                    .berth(&["-x", "sh", "-c", "echo ran"])
+                    .env("BERTH_RUNTIME_DIR", &runtime)
+                    .output()
+                    .unwrap();
+                let stderr = text(&out.stderr);
+                assert_eq!(out.status.code(), Some(75), "{stderr}");
+                assert_eq!(text(&out.stdout), "");
+                assert!(
+                    stderr.ends_with("; an exclusive command does not run unguarded\n"),
+                    "{stderr}"
+                );
+            }
+        }
+
+        #[test]
+        fn nested_call_is_recognised_in_a_read_only_runtime_directory() {
+            require_user_bus();
+            require_non_root();
+            let mut env = Env::new("slots = 1\n");
+            let script = format!(
+                r#"echo start o >> log; {}; "$0" sh -c 'echo inner >> log'"#,
+                gate_loop("gate.o")
+            );
+            env.spawn("o", &["sh", "-c", &script, BERTH]);
+            env.wait_started("o");
+            make_runtime_read_only(&env);
+            env.release("o");
+            assert!(env.wait_exit("o").success());
+            assert!(env.logged("inner"));
+            assert_eq!(env.stderr("o"), "");
+        }
+    }
 }
