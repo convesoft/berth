@@ -759,6 +759,9 @@ impl FileChange {
         }
     }
 
+    // @mara implements REQ-HOOK-SETUP
+    /// Leaves a file alone that changed since the plan was made, such as settings an agent saved
+    /// while setup waited at a prompt.
     fn write(&self) -> Result<Option<PathBuf>, String> {
         if (self.old.is_none() && self.path.is_symlink()) || read(&self.path)? != self.old {
             return Err("changed since the plan was made; run berth again".into());

@@ -810,6 +810,7 @@ mod tests {
         assert!(!may_start(&q, 3, 1));
     }
 
+    // @mara verifies REQ-QUEUE-ORDER
     #[test]
     fn exclusive_waits_for_everything_running() {
         let q = [entry(1, R, false), entry(2, W, false), entry(3, W, true)];
