@@ -12,14 +12,24 @@ Build with `cargo build --locked`.
 
 | Name | Tools and environment | Duration | Tests run | Report format and path if any |
 | --- | --- | --- | --- | --- |
-| `test` | cargo-nextest and a systemd user manager. Some tests also need sccache or Codex. | 5 s, or 9 s with sccache | 185 | JUnit in `target/nextest/default/junit.xml` |
+| `test` | cargo-nextest, a systemd user manager, sccache, Codex and T3 Code's agent slice. Filter out what you lack, as below. | 9 s, or 5 s without the sccache tests | 186 | JUnit in `target/nextest/default/junit.xml` |
 | `check` | rustfmt and Clippy: formatting and lints. | Under 1 s | None | None |
 | `check:assumptions` | `mara` with the cached Rust grammar, and `zban`. | Under 1 s | None | None |
 | `verify:npm` | Node 24 or later and npm on Linux x64 or arm64: release build, packages and an offline install. | 14 s | A smoke test | None |
 
-- Tests that lack sccache, Codex, the user bus or the T3 Code slice return early and count as
-  passed. Add `--success-output immediate` to `test` and search for `skipped` before you rely
-  on them. The only check of `REQ-NO-CACHE` needs sccache, which CI does not install.
+- A test whose prerequisite is missing fails and names it. Such tests live in modules called
+  `needs_sccache` (which also needs the user bus), `needs_codex`, `needs_user_bus`,
+  `needs_t3code_slice` and `needs_non_root`. Never return early from a test instead.
+- To run the suite without a prerequisite, leave out its module. Filtered tests are missing from
+  the report, so `tests-passed` does not pass for a contract that needs them. Name the modules
+  you left out when you report results.
+
+```sh
+cargo nextest run --locked --no-fail-fast -E 'not test(/needs_(sccache|codex)/)'
+cargo test --locked -- --skip needs_sccache --skip needs_codex
+```
+
+- CI installs a pinned sccache and leaves out only `needs_codex`.
 - To gate contracts on the report, run `test` on a clean commit and then these commands.
   Repeat `--id` for more contracts.
 

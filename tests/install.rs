@@ -178,20 +178,17 @@ fn assert_ok(out: &Output) {
     );
 }
 
-/// True when `codex app-server` can be started; a test that needs it prints why it skips.
-fn codex_available(test: &str) -> bool {
+/// Fails the test unless `codex` starts.
+fn require_codex() {
     let f = Fixture::new();
-    let ok = Command::new("codex")
+    let started = Command::new("codex")
         .env("CODEX_HOME", f.path("codex"))
         .env("BERTH_CONFIG", f.path("config/berth/config.toml"))
         .env("BERTH_RUNTIME_DIR", f.path("runtime"))
         .arg("--version")
         .output()
         .is_ok_and(|o| o.status.success());
-    if !ok {
-        eprintln!("{test}: skipped, `codex` is not installed or does not start");
-    }
-    ok
+    assert!(started, "this test needs a `codex` that starts");
 }
 
 /// The `PreToolUse` groups of a hook file without berth's group.
@@ -264,17 +261,17 @@ fn a_fresh_install_into_empty_directories_creates_every_file() {
 // @mara verifies REQ-DRY-RUN
 #[test]
 fn dry_run_shows_the_plan_and_changes_nothing() {
+    assert_dry_run_changes_nothing(&["--no-codex"]);
+}
+
+/// Dry-runs an install with `flags` and an uninstall, and returns the install's output.
+fn assert_dry_run_changes_nothing(flags: &[&str]) -> String {
     let f = Fixture::new();
     f.write("claude/settings.json", SETTINGS);
     f.write("codex/hooks.json", HOOKS_JSON);
     let before = f.snapshot();
-    let codex = if codex_available("dry_run") {
-        vec![]
-    } else {
-        vec!["--no-codex"]
-    };
     let mut args = vec!["install", "--dry-run"];
-    args.extend(&codex);
+    args.extend(flags);
     let out = f.run(&args);
     assert_ok(&out);
     assert_eq!(f.snapshot(), before);
@@ -290,15 +287,13 @@ fn dry_run_shows_the_plan_and_changes_nothing() {
         text.contains(&format!("--- {}", f.path("claude/settings.json").display())),
         "{text}"
     );
-    if codex.is_empty() {
-        assert!(text.contains("+trusted_hash = \"sha256:"), "{text}");
-    }
     assert!(text.contains("dry run: nothing was changed"), "{text}");
 
     f.run(&["install", "--no-codex"]);
     let before = f.snapshot();
     assert_ok(&f.run(&["uninstall", "--dry-run"]));
     assert_eq!(f.snapshot(), before);
+    text
 }
 
 // @mara verifies REQ-HOOK-SETUP
@@ -493,62 +488,70 @@ fn trusted_hash_line(text: &str, key: &str) -> Option<String> {
     lines.next().map(str::to_string)
 }
 
-#[test]
-fn codex_replaces_a_stale_trust_entry_and_uninstall_removes_it() {
-    if !codex_available("codex_replaces_a_stale_trust_entry") {
-        return;
+/// Skip with a filter on `needs_codex`; see AGENTS.md.
+mod needs_codex {
+    use super::*;
+
+    // @mara verifies REQ-DRY-RUN
+    #[test]
+    fn dry_run_shows_the_codex_trust_and_changes_nothing() {
+        require_codex();
+        let text = assert_dry_run_changes_nothing(&[]);
+        assert!(text.contains("+trusted_hash = \"sha256:"), "{text}");
     }
-    let f = Fixture::new();
-    let config = stale_codex_config(&f);
-    f.write("codex/hooks.json", HOOKS_JSON);
-    f.write("codex/config.toml", &config);
-    let out = f.run(&["install", "--no-claude"]);
-    assert_ok(&out);
-    let key = format!("{}:pre_tool_use:0:0", f.hooks_file());
-    assert!(
-        stdout(&out).contains(&format!(
-            "codex   trusted  {key} (Codex: trustStatus trusted)"
-        )),
-        "{}",
-        stdout(&out)
-    );
-    let hooks = f.json("codex/hooks.json");
-    assert_eq!(
-        hooks["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
-        berth_command(&f, "codex")
-    );
-    let installed = f.read("codex/config.toml");
-    let line = trusted_hash_line(&installed, &key).unwrap();
-    assert!(
-        line.starts_with("trusted_hash = \"sha256:") && !line.contains("e87180aa"),
-        "{line}"
-    );
-    let old_line = trusted_hash_line(&config, &key).unwrap();
-    assert_eq!(
-        installed,
-        config.replace(&old_line, &line),
-        "only the stale hash changed"
-    );
-    assert!(stdout(&out).contains("check   ok       berth hook codex"));
 
-    let again = f.run(&["install", "--no-claude"]);
-    assert_ok(&again);
-    assert_eq!(f.read("codex/config.toml"), installed);
-    assert!(stdout(&again).contains("codex   keep"));
+    #[test]
+    fn codex_replaces_a_stale_trust_entry_and_uninstall_removes_it() {
+        require_codex();
+        let f = Fixture::new();
+        let config = stale_codex_config(&f);
+        f.write("codex/hooks.json", HOOKS_JSON);
+        f.write("codex/config.toml", &config);
+        let out = f.run(&["install", "--no-claude"]);
+        assert_ok(&out);
+        let key = format!("{}:pre_tool_use:0:0", f.hooks_file());
+        assert!(
+            stdout(&out).contains(&format!(
+                "codex   trusted  {key} (Codex: trustStatus trusted)"
+            )),
+            "{}",
+            stdout(&out)
+        );
+        let hooks = f.json("codex/hooks.json");
+        assert_eq!(
+            hooks["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
+            berth_command(&f, "codex")
+        );
+        let installed = f.read("codex/config.toml");
+        let line = trusted_hash_line(&installed, &key).unwrap();
+        assert!(
+            line.starts_with("trusted_hash = \"sha256:") && !line.contains("e87180aa"),
+            "{line}"
+        );
+        let old_line = trusted_hash_line(&config, &key).unwrap();
+        assert_eq!(
+            installed,
+            config.replace(&old_line, &line),
+            "only the stale hash changed"
+        );
+        assert!(stdout(&out).contains("check   ok       berth hook codex"));
 
-    assert_ok(&f.run(&["uninstall", "--no-claude"]));
-    assert_eq!(f.read("codex/hooks.json"), HOOKS_JSON, "byte for byte");
-    let stale = format!("[hooks.state.\"{key}\"]\n{old_line}\n\n");
-    assert_eq!(f.read("codex/config.toml"), config.replace(&stale, ""));
-}
+        let again = f.run(&["install", "--no-claude"]);
+        assert_ok(&again);
+        assert_eq!(f.read("codex/config.toml"), installed);
+        assert!(stdout(&again).contains("codex   keep"));
 
-#[test]
-fn codex_appends_trust_and_uninstall_restores_config_byte_for_byte() {
-    if !codex_available("codex_appends_trust") {
-        return;
+        assert_ok(&f.run(&["uninstall", "--no-claude"]));
+        assert_eq!(f.read("codex/hooks.json"), HOOKS_JSON, "byte for byte");
+        let stale = format!("[hooks.state.\"{key}\"]\n{old_line}\n\n");
+        assert_eq!(f.read("codex/config.toml"), config.replace(&stale, ""));
     }
-    let f = Fixture::new();
-    let hooks = r#"{
+
+    #[test]
+    fn codex_appends_trust_and_uninstall_restores_config_byte_for_byte() {
+        require_codex();
+        let f = Fixture::new();
+        let hooks = r#"{
   "hooks": {
     "PreToolUse": [
       {
@@ -564,87 +567,120 @@ fn codex_appends_trust_and_uninstall_restores_config_byte_for_byte() {
   }
 }
 "#;
-    let config = format!(
-        "model = \"m\"\n\n[hooks.state.\"{}:pre_tool_use:0:0\"]\ntrusted_hash = \"sha256:user\"\n",
-        f.hooks_file()
-    );
-    f.write("codex/hooks.json", hooks);
-    f.write("codex/config.toml", &config);
-    let out = f.run(&["install", "--no-claude"]);
-    assert_ok(&out);
-    let key = format!("{}:pre_tool_use:1:0", f.hooks_file());
-    let installed = f.read("codex/config.toml");
-    let line = trusted_hash_line(&installed, &key).unwrap();
-    assert_eq!(
-        installed,
-        format!("{config}\n[hooks.state.\"{key}\"]\n{line}\n")
-    );
-    assert_eq!(f.backups("codex").len(), 2);
+        let config = format!(
+            "model = \"m\"\n\n[hooks.state.\"{}:pre_tool_use:0:0\"]\ntrusted_hash = \"sha256:user\"\n",
+            f.hooks_file()
+        );
+        f.write("codex/hooks.json", hooks);
+        f.write("codex/config.toml", &config);
+        let out = f.run(&["install", "--no-claude"]);
+        assert_ok(&out);
+        let key = format!("{}:pre_tool_use:1:0", f.hooks_file());
+        let installed = f.read("codex/config.toml");
+        let line = trusted_hash_line(&installed, &key).unwrap();
+        assert_eq!(
+            installed,
+            format!("{config}\n[hooks.state.\"{key}\"]\n{line}\n")
+        );
+        assert_eq!(f.backups("codex").len(), 2);
 
-    assert_ok(&f.run(&["uninstall", "--no-claude"]));
-    assert_eq!(f.read("codex/hooks.json"), hooks);
-    assert_eq!(f.read("codex/config.toml"), config);
-}
-
-#[test]
-fn codex_trust_as_the_only_hooks_entry_comes_and_goes_byte_for_byte() {
-    if !codex_available("codex_trust_as_the_only_hooks_entry") {
-        return;
+        assert_ok(&f.run(&["uninstall", "--no-claude"]));
+        assert_eq!(f.read("codex/hooks.json"), hooks);
+        assert_eq!(f.read("codex/config.toml"), config);
     }
-    let f = Fixture::new();
-    let config = "model = \"gpt-6.1-sol\"\nmodel_reasoning_effort = \"low\"\n";
-    f.write("codex/hooks.json", HOOKS_JSON);
-    f.write("codex/config.toml", config);
-    assert_ok(&f.run(&["install", "--no-claude"]));
-    assert!(
-        f.read("codex/config.toml")
-            .starts_with(&format!("{config}\n[hooks.state."))
-    );
-    assert_ok(&f.run(&["uninstall", "--no-claude"]));
-    assert_eq!(f.read("codex/config.toml"), config);
-    assert_eq!(f.read("codex/hooks.json"), HOOKS_JSON);
-}
 
-// @mara verifies REQ-HOOK-SETUP
-#[test]
-fn codex_uninstall_moves_the_trust_of_hooks_added_after_berth() {
-    if !codex_available("codex_uninstall_moves_trust") {
-        return;
+    #[test]
+    fn codex_trust_as_the_only_hooks_entry_comes_and_goes_byte_for_byte() {
+        require_codex();
+        let f = Fixture::new();
+        let config = "model = \"gpt-6.1-sol\"\nmodel_reasoning_effort = \"low\"\n";
+        f.write("codex/hooks.json", HOOKS_JSON);
+        f.write("codex/config.toml", config);
+        assert_ok(&f.run(&["install", "--no-claude"]));
+        assert!(
+            f.read("codex/config.toml")
+                .starts_with(&format!("{config}\n[hooks.state."))
+        );
+        assert_ok(&f.run(&["uninstall", "--no-claude"]));
+        assert_eq!(f.read("codex/config.toml"), config);
+        assert_eq!(f.read("codex/hooks.json"), HOOKS_JSON);
     }
-    let f = Fixture::new();
-    f.write("codex/hooks.json", HOOKS_JSON);
-    f.write("codex/config.toml", "model = \"m\"\n");
-    assert_ok(&f.run(&["install", "--no-claude"]));
-    // The user adds a hook after berth's and trusts it.
-    let mut hooks = f.json("codex/hooks.json");
-    hooks["hooks"]["PreToolUse"]
-        .as_array_mut()
-        .unwrap()
-        .push(serde_json::json!(
+
+    // @mara verifies REQ-HOOK-SETUP
+    #[test]
+    fn codex_uninstall_moves_the_trust_of_hooks_added_after_berth() {
+        require_codex();
+        let f = Fixture::new();
+        f.write("codex/hooks.json", HOOKS_JSON);
+        f.write("codex/config.toml", "model = \"m\"\n");
+        assert_ok(&f.run(&["install", "--no-claude"]));
+        // The user adds a hook after berth's and trusts it.
+        let mut hooks = f.json("codex/hooks.json");
+        hooks["hooks"]["PreToolUse"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!(
         {"matcher": "Bash", "hooks": [{"type": "command", "command": "audit"}]}));
-    f.write(
-        "codex/hooks.json",
-        &serde_json::to_string_pretty(&hooks).unwrap(),
-    );
-    let h = f.hooks_file();
-    let mut config = f.read("codex/config.toml");
-    config.push_str(&format!(
-        "\n[hooks.state.\"{h}:pre_tool_use:1:0\"]\ntrusted_hash = \"sha256:audit\"\n"
-    ));
-    f.write("codex/config.toml", &config);
+        f.write(
+            "codex/hooks.json",
+            &serde_json::to_string_pretty(&hooks).unwrap(),
+        );
+        let h = f.hooks_file();
+        let mut config = f.read("codex/config.toml");
+        config.push_str(&format!(
+            "\n[hooks.state.\"{h}:pre_tool_use:1:0\"]\ntrusted_hash = \"sha256:audit\"\n"
+        ));
+        f.write("codex/config.toml", &config);
 
-    assert_ok(&f.run(&["uninstall", "--no-claude"]));
-    let left = f.json("codex/hooks.json");
-    assert_eq!(
-        left["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
-        "audit"
-    );
-    assert_eq!(
-        f.read("codex/config.toml"),
-        format!(
-            "model = \"m\"\n\n[hooks.state.\"{h}:pre_tool_use:0:0\"]\ntrusted_hash = \"sha256:audit\"\n"
-        )
-    );
+        assert_ok(&f.run(&["uninstall", "--no-claude"]));
+        let left = f.json("codex/hooks.json");
+        assert_eq!(
+            left["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
+            "audit"
+        );
+        assert_eq!(
+            f.read("codex/config.toml"),
+            format!(
+                "model = \"m\"\n\n[hooks.state.\"{h}:pre_tool_use:0:0\"]\ntrusted_hash = \"sha256:audit\"\n"
+            )
+        );
+    }
+
+    #[test]
+    fn doctor_validates_codex_trust_in_a_scratch_home() {
+        require_codex();
+        let f = Fixture::new();
+        assert_ok(&f.run(&["install", "--no-claude"]));
+        let before = f.snapshot();
+        let out = f.run(&["doctor", "--no-claude"]);
+        assert!(stdout(&out).contains("codex   ok"), "{}", stderr(&out));
+        assert_eq!(f.snapshot(), before);
+        let config = f.read("codex/config.toml");
+        let alias = f.path("codex-link");
+        std::os::unix::fs::symlink(f.path("codex"), &alias).unwrap();
+        let out = f.run(&[
+            "doctor",
+            "--no-claude",
+            "--codex-home",
+            alias.to_str().unwrap(),
+        ]);
+        assert!(stdout(&out).contains("codex   ok"), "{}", stderr(&out));
+        f.write("codex/config.toml", &format!("{config}\nenabled = false\n"));
+        let out = f.run(&["doctor", "--no-claude"]);
+        assert!(
+            stderr(&out).contains("Codex hook is disabled"),
+            "{}",
+            stderr(&out)
+        );
+        f.write("codex/config.toml", "");
+        let out = f.run(&["doctor", "--no-claude"]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(
+            stderr(&out).contains("stale Codex trust"),
+            "{}",
+            stderr(&out)
+        );
+    }
 }
 
 #[test]
@@ -1452,44 +1488,6 @@ fn doctor_checks_the_active_checkout_and_never_uses_its_rules_as_machine_setting
     if !stderr(&out).contains("berth: systemd:") {
         assert_ok(&out);
     }
-}
-
-#[test]
-fn doctor_validates_codex_trust_in_a_scratch_home() {
-    if !codex_available("doctor_validates_codex_trust") {
-        return;
-    }
-    let f = Fixture::new();
-    assert_ok(&f.run(&["install", "--no-claude"]));
-    let before = f.snapshot();
-    let out = f.run(&["doctor", "--no-claude"]);
-    assert!(stdout(&out).contains("codex   ok"), "{}", stderr(&out));
-    assert_eq!(f.snapshot(), before);
-    let config = f.read("codex/config.toml");
-    let alias = f.path("codex-link");
-    std::os::unix::fs::symlink(f.path("codex"), &alias).unwrap();
-    let out = f.run(&[
-        "doctor",
-        "--no-claude",
-        "--codex-home",
-        alias.to_str().unwrap(),
-    ]);
-    assert!(stdout(&out).contains("codex   ok"), "{}", stderr(&out));
-    f.write("codex/config.toml", &format!("{config}\nenabled = false\n"));
-    let out = f.run(&["doctor", "--no-claude"]);
-    assert!(
-        stderr(&out).contains("Codex hook is disabled"),
-        "{}",
-        stderr(&out)
-    );
-    f.write("codex/config.toml", "");
-    let out = f.run(&["doctor", "--no-claude"]);
-    assert_eq!(out.status.code(), Some(1));
-    assert!(
-        stderr(&out).contains("stale Codex trust"),
-        "{}",
-        stderr(&out)
-    );
 }
 
 /// Drive the real terminal after each prompt appears. Keep the slave open to check

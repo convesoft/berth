@@ -552,77 +552,82 @@ fn make_runtime_read_only(env: &Env) {
     read_only(&env.path("run"));
 }
 
-fn running_as_root() -> bool {
-    unsafe { libc::geteuid() == 0 }
-}
-
-// @mara verifies REQ-QUEUE-FAILURE
-#[test]
-fn unusable_runtime_directory_fails_open_for_shared_and_refuses_exclusive() {
-    if running_as_root() {
-        return;
-    }
-    let env = Env::new("slots = 1\n");
-    // The queue's directories read-only, with its files writable and then also read-only (as
-    // in the Codex sandbox, where the lock file still opens read-only and locks), and a runtime
-    // directory that cannot be created.
-    let not_a_directory = env.path("config.toml").join("run");
-    for (round, runtime) in [env.path("run"), env.path("run"), not_a_directory]
-        .into_iter()
-        .enumerate()
-    {
-        if round == 0 {
-            assert!(env.output(&["true"]).status.success());
-            read_only(&env.slots_dir());
-            read_only(&env.path("run"));
-        } else if round == 1 {
-            make_runtime_read_only(&env);
-        }
-        let out = env
-            .berth(&["sh", "-c", "echo ran"])
-            .env("BERTH_RUNTIME_DIR", &runtime)
-            .output()
-            .unwrap();
-        let stderr = text(&out.stderr);
-        assert!(out.status.success(), "{stderr}");
-        assert_eq!(text(&out.stdout), "ran\n");
-        let lines = stderr_lines(&stderr);
-        assert_eq!(lines.len(), 1, "{stderr}");
-        assert!(lines[0].ends_with("; running without a slot"), "{stderr}");
-        assert_eq!(stderr.lines().count(), 1, "{stderr}");
-
-        let out = env
-            .berth(&["-x", "sh", "-c", "echo ran"])
-            .env("BERTH_RUNTIME_DIR", &runtime)
-            .output()
-            .unwrap();
-        let stderr = text(&out.stderr);
-        assert_eq!(out.status.code(), Some(75), "{stderr}");
-        assert_eq!(text(&out.stdout), "");
-        assert!(
-            stderr.ends_with("; an exclusive command does not run unguarded\n"),
-            "{stderr}"
-        );
-    }
-}
-
-#[test]
-fn nested_call_is_recognised_in_a_read_only_runtime_directory() {
-    if running_as_root() {
-        return;
-    }
-    let mut env = Env::new("slots = 1\n");
-    let script = format!(
-        r#"echo start o >> log; {}; "$0" sh -c 'echo inner >> log'"#,
-        gate_loop("gate.o")
+fn require_non_root() {
+    assert_ne!(
+        unsafe { libc::geteuid() },
+        0,
+        "this test needs a user other than root"
     );
-    env.spawn("o", &["sh", "-c", &script, BERTH]);
-    env.wait_started("o");
-    make_runtime_read_only(&env);
-    env.release("o");
-    assert!(env.wait_exit("o").success());
-    assert!(env.logged("inner"));
-    assert_eq!(env.stderr("o"), "");
+}
+
+/// Root ignores file permissions. Skip with a filter on `needs_non_root`; see AGENTS.md.
+mod needs_non_root {
+    use super::*;
+
+    // @mara verifies REQ-QUEUE-FAILURE
+    #[test]
+    fn unusable_runtime_directory_fails_open_for_shared_and_refuses_exclusive() {
+        require_non_root();
+        let env = Env::new("slots = 1\n");
+        // The queue's directories read-only, with its files writable and then also read-only (as
+        // in the Codex sandbox, where the lock file still opens read-only and locks), and a runtime
+        // directory that cannot be created.
+        let not_a_directory = env.path("config.toml").join("run");
+        for (round, runtime) in [env.path("run"), env.path("run"), not_a_directory]
+            .into_iter()
+            .enumerate()
+        {
+            if round == 0 {
+                assert!(env.output(&["true"]).status.success());
+                read_only(&env.slots_dir());
+                read_only(&env.path("run"));
+            } else if round == 1 {
+                make_runtime_read_only(&env);
+            }
+            let out = env
+                .berth(&["sh", "-c", "echo ran"])
+                .env("BERTH_RUNTIME_DIR", &runtime)
+                .output()
+                .unwrap();
+            let stderr = text(&out.stderr);
+            assert!(out.status.success(), "{stderr}");
+            assert_eq!(text(&out.stdout), "ran\n");
+            let lines = stderr_lines(&stderr);
+            assert_eq!(lines.len(), 1, "{stderr}");
+            assert!(lines[0].ends_with("; running without a slot"), "{stderr}");
+            assert_eq!(stderr.lines().count(), 1, "{stderr}");
+
+            let out = env
+                .berth(&["-x", "sh", "-c", "echo ran"])
+                .env("BERTH_RUNTIME_DIR", &runtime)
+                .output()
+                .unwrap();
+            let stderr = text(&out.stderr);
+            assert_eq!(out.status.code(), Some(75), "{stderr}");
+            assert_eq!(text(&out.stdout), "");
+            assert!(
+                stderr.ends_with("; an exclusive command does not run unguarded\n"),
+                "{stderr}"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_call_is_recognised_in_a_read_only_runtime_directory() {
+        require_non_root();
+        let mut env = Env::new("slots = 1\n");
+        let script = format!(
+            r#"echo start o >> log; {}; "$0" sh -c 'echo inner >> log'"#,
+            gate_loop("gate.o")
+        );
+        env.spawn("o", &["sh", "-c", &script, BERTH]);
+        env.wait_started("o");
+        make_runtime_read_only(&env);
+        env.release("o");
+        assert!(env.wait_exit("o").success());
+        assert!(env.logged("inner"));
+        assert_eq!(env.stderr("o"), "");
+    }
 }
 
 // @mara verifies REQ-QUEUE-FAILURE

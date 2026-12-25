@@ -1,6 +1,6 @@
 ---
 title: Stop tests with missing tools from counting as passed
-status: todo
+status: in-progress
 type: bug
 discovered_from: berth-rkxkxq
 created_at: 2026-12-25T15:04:27Z
