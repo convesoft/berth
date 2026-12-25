@@ -1,0 +1,8 @@
+{
+  "scripts": [
+    { "name": "test", "command": "cargo nextest run --locked --no-fail-fast" },
+    { "name": "check", "command": "scripts/check.sh" },
+    { "name": "check:assumptions", "command": "scripts/check-assumptions.sh" },
+    { "name": "verify:npm", "command": "scripts/verify-npm.sh" }
+  ]
+}
