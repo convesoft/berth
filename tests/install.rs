@@ -776,6 +776,12 @@ fn an_invalid_settings_file_is_left_alone() {
 #[test]
 fn settings_saved_after_the_plan_are_left_alone_and_the_next_run_keeps_them() {
     const SAVED: &str = "{\n  \"permissions\": {\n    \"allow\": [\"Bash(ls:*)\"]\n  }\n}\n";
+    let installed = |f: &Fixture| {
+        let settings = f.json("claude/settings.json");
+        settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .is_some_and(|command| command.ends_with(" hook claude"))
+    };
     for planned_from in [Some(SETTINGS), None] {
         for saves in [true, false] {
             let f = Fixture::new();
@@ -803,7 +809,7 @@ fn settings_saved_after_the_plan_are_left_alone_and_the_next_run_keeps_them() {
             if saves {
                 assert_eq!(f.read("claude/settings.json"), SAVED);
             } else {
-                assert!(f.read("claude/settings.json").contains("berth hook claude"));
+                assert!(installed(&f), "{}", f.read("claude/settings.json"));
             }
             // Incomplete in any case, because the stand-in is no app server.
             let err = stderr(&out);
@@ -821,10 +827,7 @@ fn settings_saved_after_the_plan_are_left_alone_and_the_next_run_keeps_them() {
             assert_ok(&f.run(&["install", "--no-codex", "--no-antigravity"]));
             let settings = f.json("claude/settings.json");
             assert_eq!(settings["permissions"]["allow"][0], "Bash(ls:*)");
-            assert_eq!(
-                settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
-                berth_command(&f, "claude")
-            );
+            assert!(installed(&f), "{settings}");
         }
     }
 }

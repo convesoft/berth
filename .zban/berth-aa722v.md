@@ -8,7 +8,8 @@ discovered_from: berth-0fp5gz
 created_at: 2026-12-25T15:13:12Z
 ---
 
-These README promises have tests but no requirement, so Mara cannot report a lost check.
+These README promises have tests but no requirement. Mara's `test-changes` view reports a
+removed test, but it cannot say which promise lost its check, and `tests-passed` cannot gate it.
 
 - [ ] A killed `berth` frees its slot or its place in the queue at once. A daemon it leaves
       behind holds no slot. Tests: `killed_holder_frees_its_slot`,
