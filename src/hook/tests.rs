@@ -103,6 +103,44 @@ const TABLE: &[(&str, &str, Expect)] = &[
     (APP, "git commit -m \"$(cat <<'EOF'\nfix: make cargo test pass\nEOF\n)\" && cargo test", Rewrite("git commit -m \"$(cat <<'EOF'\nfix: make cargo test pass\nEOF\n)\" && berth cargo test")),
     (APP, "cat > x.sh <<EOF\ncargo test\nEOF\ncargo build", Rewrite("cat > x.sh <<EOF\ncargo test\nEOF\nberth cargo build")),
     (APP, "if [ -f x ]; then echo; fi; cargo test", Rewrite("if [ -f x ]; then echo; fi; berth cargo test")),
+    // `((` opens nested subshells unless an adjacent `))` closes it.
+    (APP, "((cargo test) || true)", Rewrite("((berth cargo test) || true)")),
+    (APP, "((cargo test); echo done)", Rewrite("((berth cargo test); echo done)")),
+    (APP, "((cargo test) && (cargo build))", Rewrite("((berth cargo test) && (berth cargo build))")),
+    (APP, "((cargo test) )", Rewrite("((berth cargo test) )")),
+    (APP, "((cargo test)\n)", Rewrite("((berth cargo test)\n)")),
+    (APP, "((cargo test) \\\n)", Rewrite("((berth cargo test) \\\n)")),
+    (APP, "((cargo test) # it's\n)", Rewrite("((berth cargo test) # it's\n)")),
+    (APP, "(((cargo test) | cat) | (cat))", Rewrite("(((berth cargo test) | cat) | (cat))")),
+    (APP, "((echo ')'); cargo test)", Rewrite("((echo ')'); berth cargo test)")),
+    (APP, "((echo \\)); cargo test)", Rewrite("((echo \\)); berth cargo test)")),
+    (APP, "((case x in x) cargo test;; esac) )", Refuse("((case x in x) berth cargo test;; esac) )")),
+    (APP, "bash -c '((cargo test) || true)'", Rewrite("berth bash -c '((cargo test) || true)'")),
+    (APP, "f() ((cargo test) ); f", Refuse("f() ((berth cargo test) ); f")),
+    (APP, "echo $((cargo test) | cat)", Refuse("echo $((berth cargo test) | cat)")),
+    (APP, "echo \"$((cargo test) | (cat))\"", Refuse("echo \"$((berth cargo test) | (cat))\"")),
+    (APP, "x=$(((cargo test) | cat) | (cat))", Refuse("x=$(((berth cargo test) | cat) | (cat))")),
+    // Real arithmetic runs nothing.
+    (APP, "((i++)); cargo test", Rewrite("((i++)); berth cargo test")),
+    (APP, "(((1+1)*(2+3))); cargo test", Rewrite("(((1+1)*(2+3))); berth cargo test")),
+    (APP, "echo $((1+2)) $(( (1+2)*3 )) $((16#ff)) $((1 << 2)); cargo test", Rewrite("echo $((1+2)) $(( (1+2)*3 )) $((16#ff)) $((1 << 2)); berth cargo test")),
+    (APP, "for ((i=0;i<3;i++)); do echo $i; done; cargo test", Rewrite("for ((i=0;i<3;i++)); do echo $i; done; berth cargo test")),
+    (APP, "for ((i=0; i<(1+2); i++)); do cargo test; done", Refuse("for ((i=0; i<(1+2); i++)); do berth cargo test; done")),
+    (APP, "((cargo test)); echo $((cargo test))", Pass),
+    // Substitutions run wherever bash expands them.
+    (APP, "(( $(cargo test) > 1 ))", Refuse("(( $(berth cargo test) > 1 ))")),
+    (APP, "echo $(( 1 + `cargo test` ))", Refuse("echo $(( 1 + `berth cargo test` ))")),
+    (APP, "for ((i=0; i<$(cargo test); i++)); do :; done", Refuse("for ((i=0; i<$(berth cargo test); i++)); do :; done")),
+    (APP, "echo $[ $(cargo test) + 1 ]", Refuse("echo $[ $(berth cargo test) + 1 ]")),
+    (APP, "x=($(cargo test) `cargo build`)", Refuse("x=($(berth cargo test) `berth cargo build`)")),
+    (APP, "x=(<(cargo test))", Refuse("x=(<(berth cargo test))")),
+    (APP, "cat <<EOF\nit's $(cargo test)\nEOF", Refuse("cat <<EOF\nit's $(berth cargo test)\nEOF")),
+    (APP, "{ cat; } <<EOF\n`cargo test`\nEOF", Refuse("{ cat; } <<EOF\n`berth cargo test`\nEOF")),
+    (APP, "cat <<EOF\n$(cargo test 'open)\nEOF", Refuse("for example `berth cargo test …`")),
+    (APP, "cat <<'EOF'\n$(cargo test)\nEOF", Pass),
+    (APP, "cat <<EOF\n\\$(cargo test) it's \"\nEOF", Pass),
+    (APP, "time -- cargo test", Rewrite("time -- berth cargo test")),
+    (APP, "time -p -- cargo test", Rewrite("time -p -- berth cargo test")),
     // The Node world.
     (APP, "pnpm test", Rewrite("berth pnpm test")),
     (APP, "pnpm --filter app build", Rewrite("berth pnpm --filter app build")),
@@ -654,4 +692,11 @@ fn example_configuration() {
     shared("zban", "cargo check --workspace");
     shared("zban", "pnpm nx run-many -t test");
     assert_eq!(decide("scratch", "cargo test --release"), "");
+}
+
+/// Each level of nesting is looked at once more, not twice as often.
+#[test]
+fn nested_parentheses_do_not_multiply_the_work() {
+    let deep = format!("{}cargo test{}", "$((echo ".repeat(20), ") )".repeat(20));
+    assert!(matches!(decide(APP, &deep), Decision::Refuse { .. }));
 }
