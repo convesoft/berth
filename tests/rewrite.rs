@@ -47,6 +47,8 @@ const CASES: &[&str] = &[
     "echo \"${x:-'$(tool '+%Y')'} ${x:-'}\"' $y '}\"'} ${x:-'$y}\"'}\"; cargo test",
     "cat <<EOF\n${x:-'`tool '+%Y'`'}\nEOF\ncargo test",
     "declare -A n; (( n['`']++ )); echo $(( n['`'] + 1 )); cargo test",
+    "declare -A n; echo \"${n['`']:-0} ${n['${']+a} ${n['$(cargo test)']:-0}\"; cargo test",
+    "declare -A n; echo \"${n[']']:-'$(cargo test)'}\"",
     "x=a; echo \"${x#'$(cargo test)'} ${x//'`'/} ${x%$'\\n'}\"; cargo test",
     "cat <<EOF\n${x/{/y} ${x:-{a}\nEOF\ncargo test",
     "echo ${x:-{a,b}} ${x:-${y:-{}} \"costs 5$\" \"a $' b\"; cargo test",

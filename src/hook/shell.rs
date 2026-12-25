@@ -1024,19 +1024,24 @@ impl Parser<'_> {
         Ok(false)
     }
 
-    /// Whether this is the inside of `${name-word}` or the like with `+`, `=`, `?` or a colon.
-    fn gives_default(&self) -> bool {
-        let rest = self.rest();
-        let rest = rest.strip_prefix(b"!").unwrap_or(rest);
-        let is_name = |c: &&u8| c.is_ascii_alphanumeric() || **c == b'_';
-        let name = rest.iter().take_while(is_name).count().max(1);
-        let mut rest = rest.get(name..).unwrap_or(&[]);
-        if rest.first() == Some(&b'[') {
-            let index = rest.iter().position(|c| *c == b']');
-            rest = index.map_or(&[], |i| &rest[i + 1..]);
+    /// The name after `${`, with its `[...]`.
+    fn parameter(&mut self, place: Place, dir: &Dir) -> Result<(), Error> {
+        let is_name = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+        if self.peek() == Some(b'!') && self.peek_at(1).is_some_and(is_name) {
+            self.pos += 1;
         }
-        let rest = rest.strip_prefix(b":").unwrap_or(rest);
-        matches!(rest.first(), Some(b'-' | b'+' | b'=' | b'?'))
+        if self.peek().is_some_and(|c| b"@*#?-$!".contains(&c)) {
+            self.pos += 1;
+        } else {
+            while self.peek().is_some_and(is_name) {
+                self.pos += 1;
+            }
+            if self.peek() == Some(b'[') {
+                self.pos += 1;
+                self.balanced(b'[', b']', false, place, dir)?;
+            }
+        }
+        Ok(())
     }
 
     /// `'...'`, unread.
@@ -1049,9 +1054,11 @@ impl Parser<'_> {
 
     /// The rest of `${...}`. Only `${` nests, not `{`.
     fn braces(&mut self, place: Place, dir: &Dir, quoted: bool) -> Result<(), Error> {
+        self.parameter(place, dir)?;
         // Single quotes keep their meaning in a pattern, as in `"${name#'...'}"`.
         // In a default value they still pair, but the shell expands what is between them.
-        let quoted = quoted && self.gives_default();
+        let operator = self.peek_at(usize::from(self.peek() == Some(b':')));
+        let quoted = quoted && matches!(operator, Some(b'-' | b'+' | b'=' | b'?'));
         let mut paired = false;
         while let Some(c) = self.peek() {
             match c {

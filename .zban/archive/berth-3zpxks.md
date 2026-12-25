@@ -75,10 +75,18 @@ refused it. The quotes are now plain characters there. The same scan in arithmet
 such as ``n['`']`` and is gone: bash fails on every line it was for (`berth-57vssa`). A comment
 in backquotes now ends at the closing one, so ``Fixes `#12` `` in a here-document is no longer refused.
 
-Then 109000 generated lines of quotes, braces and substitutions, 72000 of them valid, each run in
-bash with a stand-in `cargo`: No line that ran
-`cargo` got past the new hook but not the old one, and none crashed. Three valid lines are newly
-refused, all without meaning, such as ``${x/`)`\"}`` in a here-document.
+A fourth review found that quotes in the key of `${n['`']:-0}` were read as part of the default
+value. The parser now reads the name and its `[...]` first.
+
+Last, two runs of 35 to 40 s each on the final parser, four processes in all, compared the old and
+new hook on 86000 generated lines of quotes, braces, keys and substitutions, 63000 of them valid,
+with bash and a stand-in `cargo` as the judge. None crashed, nor did 1080 lines with up to 4000
+nested openers. What is left differs from the old hook only where bash fails:
+
+- A default value with a quoted, unclosed opener, such as `"${x+'${'}"`, is refused. Bash calls it
+  a bad substitution whenever it uses that value.
+- Quoted substitutions in arithmetic run before bash rejects the expression (`berth-57vssa`). The
+  old hook passes them too, except next to an unclosed opener, where it refused by accident.
 
 Ruled out: counting parentheses without quotes and substitutions, since `((echo ')'); cargo test)`
 needs both. Not run: bash other than 5.3, and dash as `/bin/sh` for the stand-ins.
