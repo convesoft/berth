@@ -5,6 +5,8 @@
 //! What it does not know (`coproc`, extended globs, a closing keyword missing) is a parse error;
 //! the caller then falls back to looking for heavy programs in the bare words.
 
+use std::collections::HashSet;
+
 /// One word of a simple command, without redirections.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Word {
@@ -88,6 +90,7 @@ pub fn parse_range(s: &str, start: usize, end: usize) -> Result<Script, Error> {
         script: Script::default(),
         pending: Vec::new(),
         pipelines: 0,
+        nested: HashSet::new(),
     };
     p.list(Place::Open, Stop::Eof, &Dir::default())?;
     Ok(p.script)
@@ -109,6 +112,10 @@ enum Stop<'k> {
 
 struct Pending {
     delim: Vec<u8>,
+    /// The delimiter is unquoted, so the shell expands the body.
+    expands: bool,
+    place: Place,
+    dir: Dir,
     strip_tabs: bool,
     owner: Option<usize>,
 }
@@ -121,6 +128,8 @@ struct Parser<'a> {
     script: Script,
     pending: Vec<Pending>,
     pipelines: usize,
+    /// Where `((` is known to open nested subshells, so that nesting does not multiply the work.
+    nested: HashSet<usize>,
 }
 
 enum Cd {
@@ -236,12 +245,12 @@ impl Parser<'_> {
     fn newline(&mut self) -> Result<(), Error> {
         self.pos += 1;
         for heredoc in std::mem::take(&mut self.pending) {
-            self.read_body(heredoc);
+            self.read_body(heredoc)?;
         }
         Ok(())
     }
 
-    fn read_body(&mut self, heredoc: Pending) {
+    fn read_body(&mut self, heredoc: Pending) -> Result<(), Error> {
         let start = self.pos;
         let end;
         loop {
@@ -274,6 +283,34 @@ impl Parser<'_> {
                 body: (start, end),
             });
         }
+        if heredoc.expands {
+            let after = std::mem::replace(&mut self.pos, start);
+            let all = self.s;
+            self.s = &all[..end];
+            let backquote = std::mem::take(&mut self.backquote);
+            let result = self.expansions(heredoc.place, &heredoc.dir);
+            self.backquote = backquote;
+            self.s = all;
+            self.pos = after;
+            result?;
+        }
+        Ok(())
+    }
+
+    /// The substitutions in the body of a here-document, where quotes are plain characters.
+    fn expansions(&mut self, place: Place, dir: &Dir) -> Result<(), Error> {
+        while let Some(c) = self.peek() {
+            match c {
+                b'\\' => self.pos += 2,
+                b'$' if matches!(self.peek_at(1), Some(b'\'' | b'"')) => self.pos += 1,
+                b'$' => {
+                    self.dollar(place, dir, &mut Vec::new())?;
+                }
+                b'`' => self.backquoted(place, dir)?,
+                _ => self.pos += 1,
+            }
+        }
+        Ok(())
     }
 
     fn at_stop(&self, stop: Stop) -> bool {
@@ -303,6 +340,9 @@ impl Parser<'_> {
             }
             let cd = self.pipeline(place, &dir)?;
             self.skip_blanks();
+            if self.peek() == Some(b'#') {
+                self.skip_comment();
+            }
             let mut apply = true;
             match self.peek() {
                 Some(b'\n') => self.newline()?,
@@ -344,6 +384,10 @@ impl Parser<'_> {
                 self.skip_blanks();
                 if self.at_word("-p") {
                     self.pos += 2;
+                    self.skip_blanks();
+                }
+                if self.at_word("--") {
+                    self.pos += 2;
                 }
             } else if self.at_word("!") {
                 self.pos += 1;
@@ -384,9 +428,7 @@ impl Parser<'_> {
     ) -> Result<Option<usize>, Error> {
         self.skip_blanks();
         if self.peek() == Some(b'(') {
-            if self.peek_at(1) == Some(b'(') {
-                self.arithmetic(2)?;
-            } else {
+            if self.peek_at(1) != Some(b'(') || !self.arithmetic(place, dir)? {
                 self.pos += 1;
                 self.list(place, Stop::Paren, dir)?;
                 self.expect(b')')?;
@@ -436,7 +478,9 @@ impl Parser<'_> {
                     let p = close(place, Construct::Loop);
                     self.skip_blanks();
                     if self.rest().starts_with(b"((") {
-                        self.arithmetic(2)?;
+                        if !self.arithmetic(p, dir)? {
+                            return Err(Error);
+                        }
                     } else {
                         self.word(p, dir)?;
                         self.skip_separators()?;
@@ -598,21 +642,79 @@ impl Parser<'_> {
         }
     }
 
-    /// Skips `((...))` or the rest of `$((...))`, with `open` parentheses already ahead.
-    fn arithmetic(&mut self, open: usize) -> Result<(), Error> {
-        self.pos += open;
-        let mut depth = open;
-        while let Some(c) = self.peek() {
+    /// At `((`: consumes `((...))` and says so, or stays there when these are nested subshells.
+    /// As in bash, it is arithmetic only when the `)` that closes the second `(` is directly
+    /// followed by another one.
+    fn arithmetic(&mut self, place: Place, dir: &Dir) -> Result<bool, Error> {
+        let start = self.pos;
+        if self.nested.contains(&start) {
+            return Ok(false);
+        }
+        let simples = self.script.simples.len();
+        let heredocs = self.script.heredocs.len();
+        let pipelines = self.pipelines;
+        self.pos += 2;
+        self.enter()?;
+        self.balanced(b'(', b')', false, place, dir)?;
+        self.leave();
+        if self.peek() == Some(b')') {
             self.pos += 1;
+            return Ok(true);
+        }
+        // Read it again as commands.
+        self.script.simples.truncate(simples);
+        self.script.heredocs.truncate(heredocs);
+        self.pipelines = pipelines;
+        self.pos = start;
+        self.nested.insert(start);
+        Ok(false)
+    }
+
+    /// Text up to and including the `shut` that matches an `open` already consumed, with the
+    /// commands of the substitutions in it. `words`: `#` starts a comment and `<(` a process
+    /// substitution, as in an array.
+    fn balanced(
+        &mut self,
+        open: u8,
+        shut: u8,
+        words: bool,
+        place: Place,
+        dir: &Dir,
+    ) -> Result<(), Error> {
+        let mut depth = 1;
+        while let Some(c) = self.peek() {
             match c {
-                b'(' => depth += 1,
-                b')' => {
+                _ if c == open => {
+                    depth += 1;
+                    self.pos += 1;
+                }
+                _ if c == shut => {
                     depth -= 1;
+                    self.pos += 1;
                     if depth == 0 {
                         return Ok(());
                     }
                 }
-                _ => {}
+                b'\'' => {
+                    self.pos += 1;
+                    let len = self.rest().iter().position(|c| *c == b'\'').ok_or(Error)?;
+                    self.pos += len + 1;
+                }
+                b'"' => {
+                    self.pos += 1;
+                    self.double_quoted(place, dir, &mut Vec::new())?;
+                }
+                b'\\' => self.pos += 2,
+                b'$' => {
+                    self.dollar(place, dir, &mut Vec::new())?;
+                }
+                b'`' if self.backquote > 0 => return Err(Error),
+                b'`' => self.backquoted(place, dir)?,
+                b'<' | b'>' if words && self.peek_at(1) == Some(b'(') => {
+                    self.word(place, dir)?;
+                }
+                b'#' if words && b" \t\n(".contains(&self.s[self.pos - 1]) => self.skip_comment(),
+                _ => self.pos += 1,
             }
         }
         Err(Error)
@@ -654,8 +756,12 @@ impl Parser<'_> {
         }
         let target = self.word(place, dir)?;
         if *op == b"<<" || *op == b"<<-" {
+            let raw = &self.s[target.start..target.end];
             self.pending.push(Pending {
                 delim: target.text.into_bytes(),
+                expands: !raw.iter().any(|c| b"'\"\\".contains(c)),
+                place,
+                dir: dir.clone(),
                 strip_tabs: *op == b"<<-",
                 owner,
             });
@@ -719,11 +825,8 @@ impl Parser<'_> {
         let mut literal = true;
         if matches!(self.peek(), Some(b'<' | b'>')) && self.peek_at(1) == Some(b'(') {
             self.pos += 2;
-            self.list(
-                close(place, Construct::ProcessSubstitution),
-                Stop::Paren,
-                dir,
-            )?;
+            let place = close(place, Construct::ProcessSubstitution);
+            self.substitution(place, Stop::Paren, dir)?;
             self.expect(b')')?;
             literal = false;
         }
@@ -734,7 +837,8 @@ impl Parser<'_> {
                     // `name=(...)` assigns an array; anywhere else `(` ends the word.
                     if is_assignment_prefix(&self.s[start..self.pos]) {
                         let open = self.pos;
-                        self.array()?;
+                        self.pos += 1;
+                        self.balanced(b'(', b')', true, place, dir)?;
                         text.extend_from_slice(&self.s[open..self.pos]);
                         literal = false;
                     } else {
@@ -791,47 +895,22 @@ impl Parser<'_> {
         })
     }
 
-    /// The inside of `name=(...)`, after the name.
-    fn array(&mut self) -> Result<(), Error> {
-        self.pos += 1;
-        let mut depth = 1;
-        while let Some(c) = self.peek() {
-            match c {
-                b'(' => depth += 1,
-                b')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        self.pos += 1;
-                        return Ok(());
-                    }
-                }
-                b'\'' => {
-                    self.pos += 1;
-                    let len = self.rest().iter().position(|c| *c == b'\'').ok_or(Error)?;
-                    self.pos += len;
-                }
-                b'"' => {
-                    self.pos += 1;
-                    let mut sink = Vec::new();
-                    self.double_quoted(
-                        Place::Closed(Construct::Substitution),
-                        &Dir::default(),
-                        &mut sink,
-                    )?;
-                    continue;
-                }
-                b'\\' => self.pos += 1,
-                _ => {}
-            }
-            self.pos += 1;
+    /// The commands of a substitution. Its newlines do not start the here-documents of the line
+    /// around it, and its own must end within it.
+    fn substitution(&mut self, place: Place, stop: Stop, dir: &Dir) -> Result<(), Error> {
+        let outer = std::mem::take(&mut self.pending);
+        self.list(place, stop, dir)?;
+        if !self.pending.is_empty() {
+            return Err(Error);
         }
-        Err(Error)
+        self.pending = outer;
+        Ok(())
     }
 
     fn backquoted(&mut self, place: Place, dir: &Dir) -> Result<(), Error> {
         self.pos += 1;
         self.backquote += 1;
-        let result = self.list(close(place, Construct::Backquote), Stop::Backquote, dir);
+        let result = self.substitution(close(place, Construct::Backquote), Stop::Backquote, dir);
         self.backquote -= 1;
         result?;
         self.expect(b'`')
@@ -885,19 +964,17 @@ impl Parser<'_> {
     fn dollar(&mut self, place: Place, dir: &Dir, text: &mut Vec<u8>) -> Result<bool, Error> {
         let start = self.pos;
         match self.peek_at(1) {
-            Some(b'(') if self.peek_at(2) == Some(b'(') => {
-                self.pos += 1;
-                self.arithmetic(2)?;
-            }
             Some(b'(') => {
-                self.pos += 2;
-                self.list(close(place, Construct::Substitution), Stop::Paren, dir)?;
-                self.expect(b')')?;
+                self.pos += 1;
+                if self.peek_at(1) != Some(b'(') || !self.arithmetic(place, dir)? {
+                    self.pos += 1;
+                    self.substitution(close(place, Construct::Substitution), Stop::Paren, dir)?;
+                    self.expect(b')')?;
+                }
             }
             Some(b'[') => {
                 self.pos += 2;
-                let len = self.rest().iter().position(|c| *c == b']').ok_or(Error)?;
-                self.pos += len + 1;
+                self.balanced(b'[', b']', false, place, dir)?;
             }
             Some(b'{') => {
                 self.pos += 2;

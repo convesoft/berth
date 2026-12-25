@@ -137,6 +137,8 @@ const TABLE: &[(&str, &str, Expect)] = &[
     (APP, "cat <<EOF\nit's $(cargo test)\nEOF", Refuse("cat <<EOF\nit's $(berth cargo test)\nEOF")),
     (APP, "{ cat; } <<EOF\n`cargo test`\nEOF", Refuse("{ cat; } <<EOF\n`berth cargo test`\nEOF")),
     (APP, "cat <<EOF\n$(cargo test 'open)\nEOF", Refuse("for example `berth cargo test …`")),
+    (APP, "echo $(cat <<EOF)\ncargo test", Refuse("for example `berth cargo test …`")),
+    (APP, "cat <<EOF $(echo\necho)\nx\nEOF\ncargo test", Rewrite("cat <<EOF $(echo\necho)\nx\nEOF\nberth cargo test")),
     (APP, "cat <<'EOF'\n$(cargo test)\nEOF", Pass),
     (APP, "cat <<EOF\n\\$(cargo test) it's \"\nEOF", Pass),
     (APP, "time -- cargo test", Rewrite("time -- berth cargo test")),
@@ -697,6 +699,6 @@ fn example_configuration() {
 /// Each level of nesting is looked at once more, not twice as often.
 #[test]
 fn nested_parentheses_do_not_multiply_the_work() {
-    let deep = format!("{}cargo test{}", "$((echo ".repeat(20), ") )".repeat(20));
+    let deep = format!("{}cargo test{}", "$((echo; ".repeat(20), ") )".repeat(20));
     assert!(matches!(decide(APP, &deep), Decision::Refuse { .. }));
 }
