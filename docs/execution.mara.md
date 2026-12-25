@@ -21,7 +21,7 @@ See [wait limits](../README.md#wait-limits) before setting a command timeout.
 Berth grants at most `slots` shared slots at once. A waiting exclusive command
 blocks new shared grants and starts only after every running command in the queue
 finishes, including one past its wait limit. A command is in the queue while its
-`berth` is alive and holds a ticket. A command that Berth runs directly has none,
+`berth` is alive and holds a readable ticket. A command that Berth runs directly has none,
 for example with `BERTH_BYPASS=1` or after configuration or queue access failed.
 Within each mode, Berth grants slots in arrival order.
 
@@ -141,9 +141,11 @@ A process that a finished command leaves behind holds no slot.
 
 Before a command starts in its systemd scope, Berth sets the configured CPU
 weight and soft memory ceiling on the project's slice, and the ceilings for all
-heavy work on the parent slice. A changed or removed value takes effect on the
-next command. If systemd refuses a value, Berth reports it once and runs the
-command in its scope anyway. Berth never changes a slice it nests under.
+heavy work on the parent slice. It uses the configuration from when `berth` was
+called, before any wait. A changed or removed value takes effect with the next
+call, until a command that was called earlier starts and sets the older values
+again. If systemd refuses a value, Berth reports it once and runs the command in
+its scope anyway. Berth never changes a slice it nests under.
 
 ---
 

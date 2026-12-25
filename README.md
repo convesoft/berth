@@ -160,8 +160,10 @@ placements; nested, T3 Code's ceilings apply as well. Weights matter only under 
 project that is alone gets every core. There is no per-command CPU cap. `berth` sets these values
 at run time, as `systemctl set-property --runtime` does (they last until the user manager
 restarts), and only when the slices' cgroup files show other values, so the usual command starts
-one `busctl` and no more: a changed configuration takes effect on the next command, and a removed
-value returns to systemd's default.
+one `busctl` and no more: a changed configuration takes effect with the next call of `berth`, and a
+removed value returns to systemd's default. `berth` reads the configuration before it waits for a
+slot, so a command that was called before the change and starts after it sets the older values
+again, until the next call.
 
 A command that leaves processes behind (a daemon it started) leaves them in its scope, which stays
 until they exit. Like the command, they are no longer in the agent's own scope.

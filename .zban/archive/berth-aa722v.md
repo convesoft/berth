@@ -30,14 +30,15 @@ REQ-SIGNALS to `docs/execution.mara.md` and linked them to the code and the test
 REQ-SIGNALS also covers a signal that ends the wait for a slot, as README promises. Its test is
 `signal_while_waiting_ends_berth_and_leaves_no_queue_entry`.
 
-Five reviews found that the first wordings promised more than Berth does. The requirements and
+Six reviews found that the first wordings promised more than Berth does. The requirements and
 README now state these limits, and Berth's behavior is unchanged:
 
 - A measurement waits only for commands in the queue. It does not see a command whose `berth` was
   killed or that runs directly, for example with `BERTH_BYPASS=1` or after the queue failed.
 - A refused limit is reported, and the command still runs.
-- A signal that arrives while `berth` takes the queue mutex, for a slot or at the wait limit, comes
-  too late to end the wait. The command may start. `berth` then passes on one such signal, unless
+- `berth` reads the configuration before it waits, so a waiter can set older limits again.
+- A signal that arrives while `berth` takes the queue mutex comes too late to end the wait if that
+  look at the queue ends it, with a slot or at the wait limit. The command may start. `berth` then passes on one such signal, unless
   the command has already finished.
 - A signal that the caller ignores or blocks does not end the wait.
 

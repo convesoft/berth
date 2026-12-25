@@ -645,7 +645,7 @@ fn signal_while_waiting_ends_berth_and_leaves_no_queue_entry() {
 
 // @mara verifies REQ-SIGNALS
 /// `berth` looks for signals between two looks at the queue. One that arrives while it takes the
-/// queue mutex, for a slot or at the wait limit, comes too late to end the wait.
+/// queue mutex comes too late if that look ends the wait, with a slot or at the wait limit.
 #[test]
 fn a_signal_that_comes_too_late_to_end_the_wait_reaches_the_command() {
     // The missing program shows that berth went on to start the command, the loop that the
