@@ -21,8 +21,10 @@ See [wait limits](../README.md#wait-limits) before setting a command timeout.
 Berth grants at most `slots` shared slots at once. A waiting exclusive command
 blocks new shared grants and starts only after every running command in the queue
 finishes, including one past its wait limit. A command is in the queue while its
-`berth` is alive and holds a readable ticket. A command that Berth runs directly has none,
-for example with `BERTH_BYPASS=1` or after configuration or queue access failed.
+`berth` is alive and holds a ticket, whatever the umask. If an exclusive command
+could start but cannot read a ticket that may be live, it exits 75 without running.
+A command that Berth runs directly has no ticket, for example with
+`BERTH_BYPASS=1` or after configuration or queue access failed.
 Within each mode, Berth grants slots in arrival order.
 
 ---
