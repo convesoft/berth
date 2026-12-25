@@ -20,8 +20,17 @@ Build with `cargo build --locked`.
 - Tests that lack sccache, Codex, the user bus or the T3 Code slice return early and count as
   passed. Add `--success-output immediate` to `test` and search for `skipped` before you rely
   on them. The only check of `REQ-NO-CACHE` needs sccache, which CI does not install.
-- To gate contracts on the report, convert it with `mara results read` and run
-  `mara query gate tests-passed`.
+- To gate contracts on the report, run `test` on a clean commit and then these commands.
+  Repeat `--id` for more contracts.
+
+```sh
+cargo metadata --format-version 1 --no-deps > target/metadata.json
+mara results read target/nextest/default/junit.xml --reporter nextest \
+  --cargo-metadata target/metadata.json --candidate "$(git rev-parse HEAD)" \
+  --output target/cases.json
+mara query gate tests-passed --id REQ-QUEUE-ORDER --input test_case=@target/cases.json \
+  --input candidate="$(git rev-parse HEAD)" --complete test_case
+```
 
 ## Issues and contracts
 

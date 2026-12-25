@@ -29,5 +29,8 @@ tests and wrote the report. `check` failed on a formatting error and on an unuse
 sccache 0.23.0 on `PATH`, no test skipped and all 185 passed. `tests-passed` passed for all
 15 requirements on a run without sccache, where the check of REQ-NO-CACHE had skipped.
 
+Review found that an exported `CDPATH` could send the scripts to another checkout. They now
+clear it.
+
 Ruled out: `cargo test` for `test`, because it writes no JUnit report. `test:files`,
 `test:affected`, `test:regression` and `benchmark:<name>`, because Berth has no such command.
