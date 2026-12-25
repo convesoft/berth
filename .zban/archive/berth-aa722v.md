@@ -30,15 +30,15 @@ REQ-SIGNALS to `docs/execution.mara.md` and linked them to the code and the test
 REQ-SIGNALS also covers a signal that ends the wait for a slot, as README promises. Its test is
 `signal_while_waiting_ends_berth_and_leaves_no_queue_entry`.
 
-Two reviews found that the first wordings promised more than Berth does. The requirements and
+Three reviews found that the first wordings promised more than Berth does. The requirements and
 README now state these limits, and Berth's behavior is unchanged:
 
 - A measurement waits only for commands in the queue. It does not see a command whose `berth` was
-  killed, that ran because the queue failed, or that used `BERTH_BYPASS=1`. REQ-QUEUE-ORDER says so.
+  killed or that runs directly, for example with `BERTH_BYPASS=1` or after the queue failed.
 - A refused limit is reported, and the command still runs.
 - A signal that arrives while `berth` takes the queue mutex, for a slot or at the wait limit, comes
   too late to end the wait. The command may start, and then receives it.
-- An ignored signal stays ignored.
+- A signal that the caller ignores or blocks does not end the wait.
 
 Added tests for limits that hold while the first command runs, a refused limit, an ignored SIGHUP,
 a signal that comes too late to end the wait, and a measurement beside commands outside the queue.
@@ -51,6 +51,9 @@ refused limit stops the command, Berth changes the slice it nests under, signals
 while the command runs or from just before its start, all four signals or only SIGHUP and SIGQUIT
 do not end the wait, an ignored signal is handled, and `BERTH_BYPASS=1` joins the queue.
 `mara project validate` and `zban check` passed.
+
+The late-signal test also passed with the test paused for 2.4 s before it took the queue mutex, and
+for 4 s before and after it sent the signal.
 
 Ruled out: linking `default_configuration_nests_under_t3_code`, because it only runs inside
 T3 Code.

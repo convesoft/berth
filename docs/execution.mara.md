@@ -21,9 +21,9 @@ See [wait limits](../README.md#wait-limits) before setting a command timeout.
 Berth grants at most `slots` shared slots at once. A waiting exclusive command
 blocks new shared grants and starts only after every running command in the queue
 finishes, including one past its wait limit. A command is in the queue while its
-`berth` is alive and holds a ticket. A command that ran because configuration or
-queue access failed, or with `BERTH_BYPASS=1`, has none. Within each mode, Berth
-grants slots in arrival order.
+`berth` is alive and holds a ticket. A command that Berth runs directly has none,
+for example with `BERTH_BYPASS=1` or after configuration or queue access failed.
+Within each mode, Berth grants slots in arrival order.
 
 ---
 
@@ -162,5 +162,5 @@ SIGINT, SIGTERM, SIGHUP, and SIGQUIT sent to `berth` reach the running command.
 While `berth` waits for a slot, the signal ends the wait, removes its place in the
 queue, and the command does not start. If the signal arrives as the wait ends for
 another reason, the command may still start, with or without a slot, and then
-receives the signal. A signal that `berth` inherits as ignored stays ignored, for
-`berth` and for the command.
+receives the signal. None of this holds for a signal that the caller of `berth`
+ignores or blocks. An ignored signal stays ignored for the command too.

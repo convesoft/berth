@@ -65,11 +65,12 @@ Agent hooks always use their own [JSON protocol](#hook).
 
 - The command runs unchanged: same arguments, working directory, stdin, stdout and stderr, and
   `berth` exits with the command's exit status (128 + signal number if a signal killed it).
-  SIGINT, SIGTERM, SIGHUP and SIGQUIT sent to `berth` reach the command, unless the caller set
-  them to be ignored, as `nohup` does with SIGHUP. `berth` stays the parent of the command and
-  creates no session or process group, so a signal to the process group reaches both. Where it has
-  no slot to hold (`BERTH_BYPASS`, a nested call, an invalid configuration) it replaces itself
-  with the command. Everything `berth` itself prints goes to stderr and starts with `berth:`.
+  SIGINT, SIGTERM, SIGHUP and SIGQUIT sent to `berth` reach the command or end the wait for a
+  slot, unless the caller ignores them, as `nohup` does with SIGHUP, or blocks them. `berth` stays
+  the parent of the command and creates no session or process group, so a signal to the process
+  group reaches both. Where it has no slot to hold (`BERTH_BYPASS`, a nested call, an invalid
+  configuration) it replaces itself with the command. Everything `berth` itself prints goes to
+  stderr and starts with `berth:`.
 - `berth` works in front of any command, not only Cargo and Node ones.
 - To run a program whose name is a `berth` subcommand (`hook`, `status`, `install`, `uninstall`,
   `sync`, `doctor`, `explain`), use `--` before the command, as in `berth -- sync`.
@@ -105,9 +106,9 @@ starting, waits until the running ones have finished, and then runs alone. Sever
 run one after another in arrival order. A nested `berth --exclusive` runs at once inside the slot
 of the outer command; inside a shared slot it says on stderr that it does not run exclusively.
 
-A measurement waits only for commands in the queue. It cannot see one that runs outside it: with
-`BERTH_BYPASS=1`, after a failure of the configuration or the queue, or after its `berth` was
-killed.
+A measurement waits only for commands in the queue. It cannot see one that runs outside it, for
+example with `BERTH_BYPASS=1`, with an argument that is not valid UTF-8, after a failure of the
+configuration or the queue, or after its `berth` was killed.
 
 ### Wait limits
 
