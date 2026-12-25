@@ -1,6 +1,6 @@
 //! `berth install` and `berth uninstall` against fixture directories: the real binary, real files
 //! and, for the Codex trust step, the real `codex app-server` (which needs no login for
-//! `hooks/list`; those tests skip with a note when `codex` is not installed). Every run passes all
+//! `hooks/list`; those tests fail when `codex` is not installed). Every run passes all
 //! target directories explicitly (Antigravity's gemini directory and T3 Code's home too) and points
 //! the environment's defaults into the fixture, so nothing outside it is touched. HOME stays as it
 //! is except in the test of the defaults, because a `codex` installed through mise needs the real
@@ -804,6 +804,68 @@ fn an_invalid_settings_file_is_left_alone() {
         stderr(&out)
     );
     assert!(f.path("bin/berth").exists());
+}
+
+// @mara verifies REQ-HOOK-SETUP
+/// An agent saves its settings after the plan was made and before it is applied, as it can while
+/// setup waits at a prompt. Setup starts `codex` in between, so a stand-in for it does the save.
+#[test]
+fn settings_saved_after_the_plan_are_left_alone_and_the_next_run_keeps_them() {
+    const SAVED: &str = "{\n  \"permissions\": {\n    \"allow\": [\"Bash(ls:*)\"]\n  }\n}\n";
+    let installed = |f: &Fixture| {
+        let settings = f.json("claude/settings.json");
+        settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .is_some_and(|command| command.ends_with(" hook claude"))
+    };
+    for planned_from in [Some(SETTINGS), None] {
+        for saves in [true, false] {
+            let f = Fixture::new();
+            if let Some(text) = planned_from {
+                f.write("claude/settings.json", text);
+            }
+            f.write("saved.json", SAVED);
+            let save = "cp \"$SAVED\" \"$CLAUDE_CONFIG_DIR/settings.json\"\n";
+            f.write(
+                "path/codex",
+                &format!("#!/bin/sh\n{}exit 1\n", if saves { save } else { "" }),
+            );
+            fs::set_permissions(f.path("path/codex"), fs::Permissions::from_mode(0o755)).unwrap();
+            let path = format!(
+                "{}:{}",
+                f.path("path").display(),
+                std::env::var("PATH").unwrap()
+            );
+            let out = f
+                .command(&["install", "--no-antigravity"])
+                .env("PATH", path)
+                .env("SAVED", f.path("saved.json"))
+                .output()
+                .unwrap();
+            if saves {
+                assert_eq!(f.read("claude/settings.json"), SAVED);
+            } else {
+                assert!(installed(&f), "{}", f.read("claude/settings.json"));
+            }
+            // Incomplete in any case, because the stand-in is no app server.
+            let err = stderr(&out);
+            assert_eq!(out.status.code(), Some(1), "{err}");
+            assert_eq!(
+                err.contains("changed since the plan was made"),
+                saves,
+                "{err}"
+            );
+            if !saves {
+                continue;
+            }
+            assert_eq!(f.backups("claude"), Vec::<String>::new());
+
+            assert_ok(&f.run(&["install", "--no-codex", "--no-antigravity"]));
+            let settings = f.json("claude/settings.json");
+            assert_eq!(settings["permissions"]["allow"][0], "Bash(ls:*)");
+            assert!(installed(&f), "{settings}");
+        }
+    }
 }
 
 #[test]
