@@ -4,9 +4,11 @@
 //! `$XDG_RUNTIME_DIR`, short enough for the server's socket) and cache directory, and stops the
 //! sccache servers and slices it started.
 
+mod common;
+
+use common::require_user_bus;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -226,16 +228,7 @@ fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
-/// Fails the test unless the user bus accepts connections and sccache runs.
-fn require_bus_and_sccache() {
-    let bus = std::env::var("DBUS_SESSION_BUS_ADDRESS")
-        .ok()
-        .and_then(|a| a.strip_prefix("unix:path=").map(PathBuf::from))
-        .unwrap_or_else(|| runtime_dir().join("bus"));
-    assert!(
-        UnixStream::connect(bus).is_ok(),
-        "this test needs a reachable user bus"
-    );
+fn require_sccache() {
     assert!(
         Command::new("sccache")
             .arg("--version")
@@ -277,7 +270,8 @@ mod needs_sccache {
 
     #[test]
     fn worktrees_share_dependency_entries_and_rustc_runs_in_the_command_scope() {
-        require_bus_and_sccache();
+        require_user_bus();
+        require_sccache();
         let s = Sandbox::new("share");
         let (main, second) = s.worktrees();
         let (rustc, log) = logging_rustc(&s);
@@ -345,7 +339,8 @@ mod needs_sccache {
     // @mara verifies REQ-NO-CACHE
     #[test]
     fn no_cache_runs_without_caches_but_queued_and_in_a_scope() {
-        require_bus_and_sccache();
+        require_user_bus();
+        require_sccache();
         let s = Sandbox::new("nocache");
         let (main, _) = s.worktrees();
         let show = r#"echo "${RUSTC_WRAPPER-none} ${BERTH_NO_CACHE-none} ${NX_SKIP_NX_CACHE-none} ${BERTH_SLOT:+slot}"; cat /proc/self/cgroup"#;
@@ -394,7 +389,8 @@ mod needs_sccache {
 
     #[test]
     fn a_cache_that_cannot_start_costs_one_line() {
-        require_bus_and_sccache();
+        require_user_bus();
+        require_sccache();
         let s = Sandbox::new("broken");
         let repo = s.dir.join("plain");
         fs::create_dir_all(&repo).unwrap();
@@ -423,7 +419,8 @@ mod needs_sccache {
 
     #[test]
     fn foreign_wrappers_stay_and_a_disabled_cache_sets_none() {
-        require_bus_and_sccache();
+        require_user_bus();
+        require_sccache();
         let s = Sandbox::new("foreign");
         let repo = s.dir.join("plain");
         fs::create_dir_all(&repo).unwrap();

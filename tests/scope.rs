@@ -3,10 +3,12 @@
 //! drop-ins it reverts when it ends. Each test states where it expects the slices: the top-level
 //! cases set `nest_under = []`, since the tests themselves may run inside T3 Code's slice.
 
+mod common;
+
+use common::require_user_bus;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant, SystemTime};
@@ -189,19 +191,6 @@ fn quiet_systemctl(args: &[&str]) {
 
 fn runtime_dir() -> Option<PathBuf> {
     std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)
-}
-
-/// Fails the test unless the user bus, which berth reaches through `busctl`, accepts connections;
-/// inside a sandbox it does not.
-fn require_user_bus() {
-    let socket = std::env::var("DBUS_SESSION_BUS_ADDRESS")
-        .ok()
-        .and_then(|a| a.strip_prefix("unix:path=").map(PathBuf::from))
-        .or_else(|| runtime_dir().map(|d| d.join("bus")));
-    assert!(
-        socket.is_some_and(|s| UnixStream::connect(s).is_ok()),
-        "this test needs a reachable user bus"
-    );
 }
 
 fn stdout(out: &Output) -> String {

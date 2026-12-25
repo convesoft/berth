@@ -18,8 +18,8 @@ Build with `cargo build --locked`.
 | `verify:npm` | Node 24 or later and npm on Linux x64 or arm64: release build, packages and an offline install. | 14 s | A smoke test | None |
 
 - A test whose prerequisite is missing fails and names it. Such tests live in modules called
-  `needs_sccache` (which also needs the user bus), `needs_codex`, `needs_user_bus`,
-  `needs_t3code_slice` and `needs_non_root`. Never return early from a test instead.
+  `needs_sccache`, `needs_codex`, `needs_user_bus`, `needs_t3code_slice` and `needs_non_root`.
+  Never return early from a test instead.
 - To run the suite without a prerequisite, leave out its module. Filtered tests are missing from
   the report, so `tests-passed` does not pass for a contract that needs them. Name the modules
   you left out when you report results.
@@ -29,6 +29,8 @@ cargo nextest run --locked --no-fail-fast -E 'not test(/needs_(sccache|codex)/)'
 cargo test --locked -- --skip needs_sccache --skip needs_codex
 ```
 
+- Without a systemd user manager, leave out `needs_user_bus`, `needs_t3code_slice` and
+  `needs_sccache`, which all use it.
 - CI installs a pinned sccache and leaves out only `needs_codex`.
 - To gate contracts on the report, run `test` on a clean commit and then these commands.
   Repeat `--id` for more contracts.
