@@ -722,7 +722,9 @@ about 10% more memory and CPU time), so 8 stays: four slots of eight jobs are th
 ## Development
 
 `cargo build`, `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt`. See
-`AGENTS.md` for the rules that keep tests away from the live machine state.
+`AGENTS.md` for the rules that keep tests away from the live machine state. Some tests need
+sccache, Codex, a systemd user manager or T3 Code's agent slice, and fail without them. Leave
+those out by module, as in `cargo test -- --skip needs_sccache --skip needs_codex`.
 
 [zban](https://github.com/convesoft/zban) stores [issues](.zban/) in Git.
 [Mara](https://github.com/convesoft/mara) links [Berth contracts](docs/index.mara.md) to Rust

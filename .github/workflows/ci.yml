@@ -30,6 +30,22 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
       - run: cargo +stable fmt --check
       - run: cargo +stable clippy --locked --all-targets -- -D warnings
+      - name: Install sccache for the cache tests
+        env:
+          VERSION: v0.23.0
+          SHA256_x86_64: 14a7dbbc66390341a5107c442d01e2c79b384d9730eaa5e480c7fbb75133fecb
+          SHA256_aarch64: 1fbb6f1e11cd2ffff123b448c45d4b436f79f308a7134a9f1bfb3f1138109007
+        run: |
+          arch=$(uname -m)
+          name="sccache-$VERSION-$arch-unknown-linux-musl"
+          sum="SHA256_$arch"
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o sccache.tar.gz \
+            "https://github.com/mozilla/sccache/releases/download/$VERSION/$name.tar.gz"
+          echo "${!sum}  sccache.tar.gz" | sha256sum --check --strict
+          mkdir sccache-bin
+          tar -xzf sccache.tar.gz -C sccache-bin --strip-components=1 "$name/sccache"
+          sccache-bin/sccache --version
       - name: Test inside the systemd user manager
         run: |
           if [[ ! -f /usr/lib/systemd/user/dbus.socket && ! -f /lib/systemd/user/dbus.socket ]]; then
@@ -59,9 +75,12 @@ jobs:
               exit 1
             fi
           done
+          # The slice is the one T3 Code runs its agents in, which one test needs. Only sccache's
+          # own tests use it: PATH holds it for this step alone. The runners have no Codex.
           systemd-run --user --wait --pipe --collect --working-directory="$PWD" \
-            --setenv=PATH="$PATH" --setenv=TMPDIR="$RUNNER_TEMP" \
-            "$(command -v cargo)" +stable test --locked
+            --slice=app-t3code-agents.slice \
+            --setenv=PATH="$RUNNER_TEMP/sccache-bin:$PATH" --setenv=TMPDIR="$RUNNER_TEMP" \
+            "$(command -v cargo)" +stable test --locked -- --skip needs_codex
       - run: cargo +stable build --release --locked
       - run: node npm/pack.mjs
       - run: node npm/smoke.mjs
