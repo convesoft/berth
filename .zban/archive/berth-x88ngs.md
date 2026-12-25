@@ -30,6 +30,10 @@ Proof: `cargo nextest run --locked --test slots -E 'test(crowd)'`
 - Unchanged code: passed 30 of 30 runs, 15 of them beside release builds, in 3.3 to 4.0 s.
 - `check` passed. `test` passed with all 193 tests.
 
+After review the callers no longer wait for each other at a barrier, which hung the test when a
+thread could not start. Without the lock the test still failed in 12 of 12 runs, each with an
+overlap. Unchanged code passed 12 of 12. With `TasksMax=12` the test now fails at once.
+
 Ruled out:
 
 - 120 commands with 17 measurements caught the missing lock as often, but took up to 5.0 s.

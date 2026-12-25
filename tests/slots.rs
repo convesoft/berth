@@ -15,8 +15,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Barrier, Mutex};
 use std::time::{Duration, Instant};
 
 const BERTH: &str = env!("CARGO_BIN_EXE_berth");
@@ -344,11 +344,9 @@ fn a_crowd_of_commands_never_exceeds_the_slots_or_overlaps_a_measurement() {
     let next = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
     let failures = Mutex::new(Vec::new());
-    let together = Barrier::new(CALLERS);
     std::thread::scope(|scope| {
         for _ in 0..CALLERS {
             scope.spawn(|| {
-                together.wait();
                 // The first failure ends the test, so that waits up to the limit do not add up.
                 while !failed.load(Ordering::SeqCst) {
                     let i = next.fetch_add(1, Ordering::SeqCst);
