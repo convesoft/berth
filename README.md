@@ -110,7 +110,7 @@ of the outer command; inside a shared slot it says on stderr that it does not ru
 A measurement waits only for commands in the queue. It cannot see one that runs outside it, for
 example with `BERTH_BYPASS=1`, with an argument that is not valid UTF-8, after a failure of the
 configuration or the queue, or after its `berth` was killed. It also skips a command whose queue
-file in the runtime directory it cannot read, which takes an unusual umask such as `0477`.
+file in the runtime directory it cannot read, for example because of an unusual umask.
 
 ### Wait limits
 
