@@ -222,8 +222,9 @@ impl Parser<'_> {
 
     fn skip_comment(&mut self) {
         while let Some(c) = self.peek() {
-            if c == b'\n' {
-                return;
+            // A backquote ends the substitution around the comment, and so the comment.
+            if c == b'\n' || (c == b'`' && self.backquote > 0) {
+                break;
             }
             self.pos += 1;
         }
@@ -702,7 +703,7 @@ impl Parser<'_> {
                         return Ok(());
                     }
                 }
-                b'\'' => self.single_quoted(!words, place, dir)?,
+                b'\'' => self.single_quoted()?,
                 b'"' => {
                     self.pos += 1;
                     self.double_quoted(place, dir, &mut Vec::new())?;
@@ -1038,30 +1039,34 @@ impl Parser<'_> {
         matches!(rest.first(), Some(b'-' | b'+' | b'=' | b'?'))
     }
 
-    /// `'...'`. `expands`: the shell pairs these quotes but still expands what is in them.
-    fn single_quoted(&mut self, expands: bool, place: Place, dir: &Dir) -> Result<(), Error> {
-        let start = self.pos + 1;
-        self.pos = start;
+    /// `'...'`, unread.
+    fn single_quoted(&mut self) -> Result<(), Error> {
+        self.pos += 1;
         let len = self.rest().iter().position(|c| *c == b'\'').ok_or(Error)?;
         self.pos += len + 1;
-        if expands {
-            self.expansions(start, start + len, place, dir)?;
-        }
         Ok(())
     }
 
     /// The rest of `${...}`. Only `${` nests, not `{`.
     fn braces(&mut self, place: Place, dir: &Dir, quoted: bool) -> Result<(), Error> {
         // Single quotes keep their meaning in a pattern, as in `"${name#'...'}"`.
+        // In a default value they still pair, but the shell expands what is between them.
         let quoted = quoted && self.gives_default();
+        let mut paired = false;
         while let Some(c) = self.peek() {
             match c {
+                b'\'' if quoted => {
+                    self.pos += 1;
+                    paired = !paired;
+                }
+                b'}' | b'"' if paired => self.pos += 1,
+                b'\\' if paired && self.peek_at(1) == Some(b'\'') => self.pos += 1,
                 b'}' => {
                     self.pos += 1;
                     return Ok(());
                 }
                 b'\\' => self.pos += 2,
-                b'\'' => self.single_quoted(quoted, place, dir)?,
+                b'\'' => self.single_quoted()?,
                 b'"' => {
                     self.pos += 1;
                     self.double_quoted(place, dir, &mut Vec::new())?;

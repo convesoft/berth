@@ -57,19 +57,28 @@ Review found two more faults, both fixed with a test that failed before: deeply 
 limit. And the example in a refusal had `berth` twice for a substitution in a here-document that
 a shell reads.
 
-A second review found more, all confirmed in bash and added to both tests, except the arithmetic
-case, which is only in the table:
+A second review found more, all confirmed in bash and added to a test:
 
 - `${x/{/y}` in a here-document was refused, though handled before. Only `${` nests in bash, so
   a lone `{` no longer counts.
-- Single quotes in arithmetic, and in a default value between double quotes or in a
-  here-document, hid substitutions that bash runs.
+- Single quotes in a default value between double quotes or in a here-document hid substitutions
+  that bash runs.
 - A line continuation in a here-document delimiter counted as quoting.
 - `$"` and `$'` between double quotes started a string, so `echo "costs 5$"` was refused.
 
 The old and new hook decide alike on 448 of 449 commands that agents ran in this project. The
 other runs `((cargo test) || true)`, which the old one missed. 189000 damaged commands, some with
 3000 nested openers, gave no crash, error output or run over 2 s.
+
+A third review found that scanning such quoted text by itself cut `'$(date '+%Y')'` in half and
+refused it. The quotes are now plain characters there. The same scan in arithmetic refused keys
+such as ``n['`']`` and is gone: bash fails on every line it was for (`berth-57vssa`). A comment
+in backquotes now ends at the closing one, so ``Fixes `#12` `` in a here-document is no longer refused.
+
+Then 109000 generated lines of quotes, braces and substitutions, 72000 of them valid, each run in
+bash with a stand-in `cargo`: No line that ran
+`cargo` got past the new hook but not the old one, and none crashed. Three valid lines are newly
+refused, all without meaning, such as ``${x/`)`\"}`` in a here-document.
 
 Ruled out: counting parentheses without quotes and substitutions, since `((echo ')'); cargo test)`
 needs both. Not run: bash other than 5.3, and dash as `/bin/sh` for the stand-ins.
