@@ -191,30 +191,37 @@ impl Env {
         file
     }
 
-    /// Stops this `berth` while it tries to take the queue mutex, which the test holds. Stopped
-    /// there, it cannot give up on the mutex, however slowly the test goes on.
-    fn stop_at_mutex(&self, pid: u32) {
+    /// Stops the `berth` started as `name` while it tries to take the queue mutex, which the test
+    /// holds. Stopped there, it cannot give up on the mutex, however slowly the test goes on.
+    /// Returns whether that worked before `berth` gave up and ran its command without a slot.
+    fn stop_at_mutex(&self, name: &str) -> bool {
+        let pid = self.children[name].id();
         let lock = self.slots_dir().join("lock").canonicalize().unwrap();
+        // The directory is unreadable once berth has exited.
         let at_mutex = || {
-            fs::read_dir(format!("/proc/{pid}/fd"))
-                .unwrap()
-                .any(|fd| fs::read_link(fd.unwrap().path()).is_ok_and(|to| to == lock))
+            fs::read_dir(format!("/proc/{pid}/fd")).is_ok_and(|fds| {
+                fds.flatten()
+                    .any(|fd| fs::read_link(fd.path()).is_ok_and(|to| to == lock))
+            })
         };
+        let too_late = || self.stderr(name).contains("running without one");
         self.wait_until("berth stops at the queue mutex", || {
             if !at_mutex() {
-                return false;
+                return too_late();
             }
             kill(pid, libc::SIGSTOP);
             self.wait_until("berth is stopped", || {
                 let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
-                stat.rsplit(") ").next().unwrap().starts_with('T')
+                let state = stat.rsplit(") ").next().unwrap();
+                state.starts_with(['T', 'Z'])
             });
             if !at_mutex() {
                 kill(pid, libc::SIGCONT);
-                return false;
+                return too_late();
             }
             true
         });
+        !too_late()
     }
 
     /// Tickets in the queue directory, live or not.
@@ -649,8 +656,8 @@ fn a_signal_that_comes_too_late_to_end_the_wait_reaches_the_command() {
     ];
     for (command, code) in commands {
         for granted in [true, false] {
-            // On a slow machine the wait limit can pass before the test holds the mutex; then a
-            // longer one is due.
+            // On a slow machine berth can give up before the test has stopped it; then a longer
+            // limit is due.
             let mut limit = if granted { 120 } else { 1 };
             let (mut env, pid, mutex) = loop {
                 let mut env = Env::new(&format!("slots = 1\nwait_shared_secs = {limit}\n"));
@@ -659,17 +666,16 @@ fn a_signal_that_comes_too_late_to_end_the_wait_reaches_the_command() {
                 let pid = env.spawn("w", command);
                 env.wait_stderr("w", "position 1 in the queue");
                 let mutex = env.hold_queue();
-                if !env.stderr("w").contains("running without one") {
+                if granted {
+                    env.release("h");
+                    assert!(env.wait_exit("h").success());
+                }
+                if env.stop_at_mutex("w") {
                     break (env, pid, mutex);
                 }
-                assert!(limit < 60, "{}", env.stderr("w"));
+                assert!(limit < 16, "{}", env.stderr("w"));
                 limit *= 4;
             };
-            if granted {
-                env.release("h");
-                assert!(env.wait_exit("h").success());
-            }
-            env.stop_at_mutex(pid);
             kill(pid, libc::SIGTERM);
             drop(mutex);
             kill(pid, libc::SIGCONT);

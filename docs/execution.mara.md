@@ -159,8 +159,9 @@ command in its scope anyway. Berth never changes a slice it nests under.
 | Contributes to | [GOAL-AGENT-CONTROL](product.mara.md#01M9T4WTFT353FVQVT65V76B60) |
 
 SIGINT, SIGTERM, SIGHUP, and SIGQUIT sent to `berth` reach the running command.
-While `berth` waits for a slot, the signal ends the wait, removes its place in the
-queue, and the command does not start. If the signal arrives as the wait ends for
-another reason, the command may still start, with or without a slot, and then
-receives the signal. None of this holds for a signal that the caller of `berth`
-ignores or blocks. An ignored signal stays ignored for the command too.
+While `berth` waits for a slot, the signal ends the wait, removes its place in
+the queue, and the command does not start. If the signal arrives as the wait
+ends for another reason, the command may still start, with or without a slot,
+and then receives the signal. If several arrive then, it may receive only one of
+them. None of this holds for a signal that the caller of `berth` ignores or
+blocks. An ignored signal stays ignored for the command too.
