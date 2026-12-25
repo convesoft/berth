@@ -318,6 +318,7 @@ fn two_projects_get_sibling_slices() {
     assert!(grandparent(&alpha).ends_with(format!("{}.slice", s.slice)));
 }
 
+// @mara verifies REQ-SLICE-LIMITS
 #[test]
 fn slice_limits_follow_the_configuration() {
     if !systemd_reachable() {
@@ -388,6 +389,7 @@ cpu_weight = 50
     assert_cgroup_file(&parent, "memory.max", &(4 * GIB).to_string());
 }
 
+// @mara verifies REQ-SLICE-LIMITS
 /// Inside a slice listed in `nest_under`, berth's slices are children of it; berth leaves that
 /// slice's own limits alone and puts its ceilings on its own parent slice.
 #[test]

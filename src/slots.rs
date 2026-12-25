@@ -88,6 +88,7 @@ pub struct Ticket {
 }
 
 impl Ticket {
+    // @mara implements REQ-SLOT-RELEASE
     /// Creates a locked ticket; the caller holds the queue mutex.
     fn create(
         dir: &Path,
@@ -759,6 +760,7 @@ fn flock(file: &File, operation: libc::c_int) -> io::Result<()> {
     }
 }
 
+// @mara implements REQ-SLOT-RELEASE
 /// Whether a live process holds the lock of this ticket. The probe takes a shared lock, so that
 /// probes of a dead ticket do not fail each other.
 fn is_held(file: &File) -> io::Result<bool> {

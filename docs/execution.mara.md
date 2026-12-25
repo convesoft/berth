@@ -105,3 +105,55 @@ It runs the command once outside the scope and returns the command's status.
 `--no-cache` and `BERTH_NO_CACHE=1` disable the sccache wrapper and tell Nx
 to skip its cache. The command keeps its queue and scope rules. Nested calls
 inherit the cache settings.
+
+---
+
+<a id="01MAPW9P64QCGFKK60AWR3FH1G"></a>
+
+### Free the slot when Berth is killed
+
+| Type | Requirement |
+| --- | --- |
+| ID | REQ-SLOT-RELEASE |
+| Status | Accepted |
+| Enforcement | Behavioral |
+| Contributes to | [GOAL-SHARED-MACHINE](product.mara.md#01M9T4WHM56TGHD87PXD1X6WN5) |
+
+If `berth` is killed, its slot or its place in the queue is free at once. Its
+command may keep running without a slot. A process that a finished command
+leaves behind holds no slot.
+
+---
+
+<a id="01MAPW9P8VKXMQZ78D28MN1T4H"></a>
+
+### Apply limits only to Berth's own slices
+
+| Type | Requirement |
+| --- | --- |
+| ID | REQ-SLICE-LIMITS |
+| Status | Accepted |
+| Enforcement | Behavioral |
+| Contributes to | [GOAL-SHARED-MACHINE](product.mara.md#01M9T4WHM56TGHD87PXD1X6WN5) |
+
+In a systemd scope, a command runs in its project's slice with the configured
+CPU weight and soft memory ceiling. The parent slice has the ceilings for all
+heavy work. A changed or removed value takes effect on the next command. Berth
+never changes a slice it nests under.
+
+---
+
+<a id="01MAPW9PAW88Q8MJSK08Z0XJHM"></a>
+
+### Pass signals on to the command
+
+| Type | Requirement |
+| --- | --- |
+| ID | REQ-SIGNALS |
+| Status | Accepted |
+| Enforcement | Behavioral |
+| Contributes to | [GOAL-AGENT-CONTROL](product.mara.md#01M9T4WTFT353FVQVT65V76B60) |
+
+SIGINT, SIGTERM, SIGHUP, and SIGQUIT sent to `berth` reach the running command.
+While `berth` waits for a slot, the signal ends it and removes its place in the
+queue, and the command never starts.

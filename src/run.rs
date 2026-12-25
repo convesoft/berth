@@ -261,6 +261,7 @@ mod signals {
         }
     }
 
+    // @mara implements REQ-SIGNALS
     extern "C" fn on_signal(signal: libc::c_int, info: *mut libc::siginfo_t, _: *mut c_void) {
         let child = CHILD.load(SeqCst);
         if child <= 0 {
@@ -276,6 +277,7 @@ mod signals {
         unsafe { libc::kill(child, signal) };
     }
 
+    // @mara implements REQ-SIGNALS
     /// Sleeps for `duration`, or less when a signal arrives; returns that signal.
     pub fn sleep(duration: Duration) -> Option<i32> {
         let pending = PENDING.swap(0, SeqCst);

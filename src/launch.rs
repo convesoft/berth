@@ -183,6 +183,7 @@ fn wait_for_move(scope: &str) -> Result<String, String> {
     }
 }
 
+// @mara implements REQ-SLICE-LIMITS
 /// Brings the slices' properties in line with the configuration; returns what went wrong.
 fn apply_limits(
     cfg: &Config,

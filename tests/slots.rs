@@ -482,6 +482,7 @@ fn exclusive_command_gives_up_after_its_wait_limit_without_running() {
     env.release("h");
 }
 
+// @mara verifies REQ-SLOT-RELEASE
 #[test]
 fn killed_holder_frees_its_slot() {
     let mut env = Env::new("slots = 1\nwait_shared_secs = 120\n");
@@ -499,6 +500,7 @@ fn killed_holder_frees_its_slot() {
     env.release("h");
 }
 
+// @mara verifies REQ-SLOT-RELEASE
 #[test]
 fn killed_waiter_leaves_the_queue() {
     let mut env = Env::new("slots = 1\nwait_shared_secs = 120\n");
@@ -515,6 +517,7 @@ fn killed_waiter_leaves_the_queue() {
     assert!(!env.logged("start a"));
 }
 
+// @mara verifies REQ-SLOT-RELEASE
 #[test]
 fn daemon_left_behind_by_the_command_holds_no_slot() {
     let env = Env::new("slots = 1\nwait_shared_secs = 120\n");
@@ -732,6 +735,7 @@ fn stdin_stdout_stderr_arguments_and_directory_pass_through() {
     assert_eq!(text(&out.stderr), "oops\n");
 }
 
+// @mara verifies REQ-SIGNALS
 #[test]
 fn signals_sent_to_berth_reach_the_command() {
     let mut env = Env::new("");
@@ -755,6 +759,7 @@ fn signals_sent_to_berth_reach_the_command() {
     }
 }
 
+// @mara verifies REQ-SIGNALS
 #[test]
 fn signal_while_waiting_ends_berth_and_leaves_no_queue_entry() {
     let mut env = Env::new("slots = 1\nwait_shared_secs = 120\n");
