@@ -284,32 +284,39 @@ impl Parser<'_> {
             });
         }
         if heredoc.expands {
-            let after = std::mem::replace(&mut self.pos, start);
-            let all = self.s;
-            self.s = &all[..end];
             let backquote = std::mem::take(&mut self.backquote);
-            let result = self.expansions(heredoc.place, &heredoc.dir);
+            let result = self.expansions(start, end, heredoc.place, &heredoc.dir);
             self.backquote = backquote;
-            self.s = all;
-            self.pos = after;
             result?;
         }
         Ok(())
     }
 
-    /// The substitutions in the body of a here-document, where quotes are plain characters.
-    fn expansions(&mut self, place: Place, dir: &Dir) -> Result<(), Error> {
+    /// The substitutions between `start` and `end`, where quotes are plain characters. The
+    /// cursor stays.
+    fn expansions(
+        &mut self,
+        start: usize,
+        end: usize,
+        place: Place,
+        dir: &Dir,
+    ) -> Result<(), Error> {
+        let after = std::mem::replace(&mut self.pos, start);
+        let all = self.s;
+        self.s = &all[..end];
         while let Some(c) = self.peek() {
             match c {
                 b'\\' => self.pos += 2,
-                b'$' if matches!(self.peek_at(1), Some(b'\'' | b'"')) => self.pos += 1,
                 b'$' => {
-                    self.dollar(place, dir, &mut Vec::new())?;
+                    self.dollar(place, dir, &mut Vec::new(), true)?;
                 }
+                b'`' if self.backquote > 0 => return Err(Error),
                 b'`' => self.backquoted(place, dir)?,
                 _ => self.pos += 1,
             }
         }
+        self.s = all;
+        self.pos = after;
         Ok(())
     }
 
@@ -695,18 +702,14 @@ impl Parser<'_> {
                         return Ok(());
                     }
                 }
-                b'\'' => {
-                    self.pos += 1;
-                    let len = self.rest().iter().position(|c| *c == b'\'').ok_or(Error)?;
-                    self.pos += len + 1;
-                }
+                b'\'' => self.single_quoted(!words, place, dir)?,
                 b'"' => {
                     self.pos += 1;
                     self.double_quoted(place, dir, &mut Vec::new())?;
                 }
                 b'\\' => self.pos += 2,
                 b'$' => {
-                    self.dollar(place, dir, &mut Vec::new())?;
+                    self.dollar(place, dir, &mut Vec::new(), false)?;
                 }
                 b'`' if self.backquote > 0 => return Err(Error),
                 b'`' => self.backquoted(place, dir)?,
@@ -756,10 +759,10 @@ impl Parser<'_> {
         }
         let target = self.word(place, dir)?;
         if *op == b"<<" || *op == b"<<-" {
-            let raw = &self.s[target.start..target.end];
+            let raw = String::from_utf8_lossy(&self.s[target.start..target.end]);
             self.pending.push(Pending {
                 delim: target.text.into_bytes(),
-                expands: !raw.iter().any(|c| b"'\"\\".contains(c)),
+                expands: !raw.replace("\\\n", "").contains(['\'', '"', '\\']),
                 place,
                 dir: dir.clone(),
                 strip_tabs: *op == b"<<-",
@@ -873,7 +876,7 @@ impl Parser<'_> {
                     }
                 }
                 b'$' => {
-                    if !self.dollar(place, dir, &mut text)? {
+                    if !self.dollar(place, dir, &mut text, false)? {
                         literal = false;
                     }
                 }
@@ -944,7 +947,7 @@ impl Parser<'_> {
                     self.pos += 2;
                 }
                 b'$' => {
-                    if !self.dollar(place, dir, text)? {
+                    if !self.dollar(place, dir, text, true)? {
                         literal = false;
                     }
                 }
@@ -961,7 +964,14 @@ impl Parser<'_> {
     }
 
     /// At a `$`; true when it stays a plain character or a quoted string.
-    fn dollar(&mut self, place: Place, dir: &Dir, text: &mut Vec<u8>) -> Result<bool, Error> {
+    /// `quoted`: between double quotes or in a here-document, where `$'` and `$"` are text.
+    fn dollar(
+        &mut self,
+        place: Place,
+        dir: &Dir,
+        text: &mut Vec<u8>,
+        quoted: bool,
+    ) -> Result<bool, Error> {
         let start = self.pos;
         match self.peek_at(1) {
             Some(b'(') => {
@@ -981,15 +991,15 @@ impl Parser<'_> {
             Some(b'{') => {
                 self.pos += 2;
                 self.enter()?;
-                self.braces(place, dir)?;
+                self.braces(place, dir, quoted)?;
                 self.leave();
             }
-            Some(b'\'') => {
+            Some(b'\'') if !quoted => {
                 self.pos += 2;
                 self.ansi_c(text)?;
                 return Ok(true);
             }
-            Some(b'"') => {
+            Some(b'"') if !quoted => {
                 self.pos += 2;
                 return self.double_quoted(place, dir, text);
             }
@@ -1013,34 +1023,51 @@ impl Parser<'_> {
         Ok(false)
     }
 
-    /// The rest of `${...}`.
-    fn braces(&mut self, place: Place, dir: &Dir) -> Result<(), Error> {
-        let mut depth = 1;
+    /// Whether this is the inside of `${name-word}` or the like with `+`, `=`, `?` or a colon.
+    fn gives_default(&self) -> bool {
+        let rest = self.rest();
+        let rest = rest.strip_prefix(b"!").unwrap_or(rest);
+        let is_name = |c: &&u8| c.is_ascii_alphanumeric() || **c == b'_';
+        let name = rest.iter().take_while(is_name).count().max(1);
+        let mut rest = rest.get(name..).unwrap_or(&[]);
+        if rest.first() == Some(&b'[') {
+            let index = rest.iter().position(|c| *c == b']');
+            rest = index.map_or(&[], |i| &rest[i + 1..]);
+        }
+        let rest = rest.strip_prefix(b":").unwrap_or(rest);
+        matches!(rest.first(), Some(b'-' | b'+' | b'=' | b'?'))
+    }
+
+    /// `'...'`. `expands`: the shell pairs these quotes but still expands what is in them.
+    fn single_quoted(&mut self, expands: bool, place: Place, dir: &Dir) -> Result<(), Error> {
+        let start = self.pos + 1;
+        self.pos = start;
+        let len = self.rest().iter().position(|c| *c == b'\'').ok_or(Error)?;
+        self.pos += len + 1;
+        if expands {
+            self.expansions(start, start + len, place, dir)?;
+        }
+        Ok(())
+    }
+
+    /// The rest of `${...}`. Only `${` nests, not `{`.
+    fn braces(&mut self, place: Place, dir: &Dir, quoted: bool) -> Result<(), Error> {
+        // Single quotes keep their meaning in a pattern, as in `"${name#'...'}"`.
+        let quoted = quoted && self.gives_default();
         while let Some(c) = self.peek() {
             match c {
                 b'}' => {
                     self.pos += 1;
-                    depth -= 1;
-                    if depth == 0 {
-                        return Ok(());
-                    }
-                }
-                b'{' => {
-                    self.pos += 1;
-                    depth += 1;
+                    return Ok(());
                 }
                 b'\\' => self.pos += 2,
-                b'\'' => {
-                    self.pos += 1;
-                    let len = self.rest().iter().position(|c| *c == b'\'').ok_or(Error)?;
-                    self.pos += len + 1;
-                }
+                b'\'' => self.single_quoted(quoted, place, dir)?,
                 b'"' => {
                     self.pos += 1;
                     self.double_quoted(place, dir, &mut Vec::new())?;
                 }
                 b'$' => {
-                    self.dollar(place, dir, &mut Vec::new())?;
+                    self.dollar(place, dir, &mut Vec::new(), quoted)?;
                 }
                 b'`' => self.backquoted(place, dir)?,
                 _ => self.pos += 1,

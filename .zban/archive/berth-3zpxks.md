@@ -57,5 +57,19 @@ Review found two more faults, both fixed with a test that failed before: deeply 
 limit. And the example in a refusal had `berth` twice for a substitution in a here-document that
 a shell reads.
 
+A second review found more, all confirmed in bash and added to both tests, except the arithmetic
+case, which is only in the table:
+
+- `${x/{/y}` in a here-document was refused, though handled before. Only `${` nests in bash, so
+  a lone `{` no longer counts.
+- Single quotes in arithmetic, and in a default value between double quotes or in a
+  here-document, hid substitutions that bash runs.
+- A line continuation in a here-document delimiter counted as quoting.
+- `$"` and `$'` between double quotes started a string, so `echo "costs 5$"` was refused.
+
+The old and new hook decide alike on 448 of 449 commands that agents ran in this project. The
+other runs `((cargo test) || true)`, which the old one missed. 189000 damaged commands, some with
+3000 nested openers, gave no crash, error output or run over 2 s.
+
 Ruled out: counting parentheses without quotes and substitutions, since `((echo ')'); cargo test)`
 needs both. Not run: bash other than 5.3, and dash as `/bin/sh` for the stand-ins.

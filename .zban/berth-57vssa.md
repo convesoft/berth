@@ -13,3 +13,5 @@ the heavy command runs. README does not list them as wrappers or refusals.
 - [ ] `trap 'cargo test' EXIT` runs its argument like `eval`
 - [ ] `builtin command cargo test` hides the program behind `builtin`
 - [ ] `dash -c '((cargo test))'`: by POSIX, a shell without `(( ))` runs nested subshells, where bash does arithmetic. Not run here, since dash is not installed
+- [ ] Thousands of chained `f() f() …` overflow the stack and abort the hook, so the agent continues
+- [ ] `` echo `echo \`cargo test\`` ``: escaped backquotes hide a nested substitution

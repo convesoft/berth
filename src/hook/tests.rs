@@ -137,10 +137,23 @@ const TABLE: &[(&str, &str, Expect)] = &[
     (APP, "cat <<EOF\nit's $(cargo test)\nEOF", Refuse("cat <<EOF\nit's $(berth cargo test)\nEOF")),
     (APP, "{ cat; } <<EOF\n`cargo test`\nEOF", Refuse("{ cat; } <<EOF\n`berth cargo test`\nEOF")),
     (APP, "cat <<EOF\n$(cargo test 'open)\nEOF", Refuse("for example `berth cargo test …`")),
+    (APP, "echo `cat <<EOF\n$(\nEOF\n`; cargo test", Refuse("for example `berth cargo test …`")),
     (APP, "echo $(cat <<EOF)\ncargo test", Refuse("for example `berth cargo test …`")),
     (APP, "cat <<EOF $(echo\necho)\nx\nEOF\ncargo test", Rewrite("cat <<EOF $(echo\necho)\nx\nEOF\nberth cargo test")),
     // The outer shell and the one that reads the body both see this command: one prefix.
     (APP, "bash <<EOF\necho $(cargo test)\nEOF", Refuse("bash <<EOF\necho $(berth cargo test)\nEOF")),
+    (APP, "cat <<E\\\nOF\n$(cargo test)\nEOF", Refuse("cat <<E\\\nOF\n$(berth cargo test)\nEOF")),
+    (APP, "(( 0 + '$(cargo test)' ))", Refuse("(( 0 + '$(berth cargo test)' ))")),
+    // Between double quotes and in a here-document, single quotes in a default value hide nothing.
+    (APP, "cat <<EOF\n${x:-'$(cargo test)'}\nEOF", Refuse("cat <<EOF\n${x:-'$(berth cargo test)'}\nEOF")),
+    (APP, "echo \"${x[1]+'$(cargo test)'}\"", Refuse("echo \"${x[1]+'$(berth cargo test)'}\"")),
+    (APP, "echo ${x:-'$(cargo test)'}", Pass),
+    (APP, "echo \"${x#'$(cargo test)'}\"", Pass),
+    (APP, "echo \"${x//'`'/} ${x%$'\\n'}\"; cargo test", Rewrite("echo \"${x//'`'/} ${x%$'\\n'}\"; berth cargo test")),
+    // Only `${` nests: a lone brace is text.
+    (APP, "cat <<EOF\n${x/{/y} ${x:-{a}\nEOF\ncargo test", Rewrite("cat <<EOF\n${x/{/y} ${x:-{a}\nEOF\nberth cargo test")),
+    (APP, "echo ${x:-{a,b}} ${x:-${y:-{}}; cargo test", Rewrite("echo ${x:-{a,b}} ${x:-${y:-{}}; berth cargo test")),
+    (APP, "echo \"costs 5$\" \"a $' b\"; cargo test", Rewrite("echo \"costs 5$\" \"a $' b\"; berth cargo test")),
     (APP, "cat <<'EOF'\n$(cargo test)\nEOF", Pass),
     (APP, "cat <<EOF\n\\$(cargo test) it's \"\nEOF", Pass),
     (APP, "time -- cargo test", Rewrite("time -- berth cargo test")),
