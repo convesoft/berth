@@ -6,10 +6,13 @@ mod common;
 
 use common::require_user_bus;
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -177,6 +180,48 @@ impl Env {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// Holds the queue mutex until the file is dropped, so that no `berth` can start waiting,
+    /// take a slot or give up meanwhile.
+    fn hold_queue(&self) -> fs::File {
+        fs::create_dir_all(self.slots_dir()).unwrap();
+        let file = fs::File::create(self.slots_dir().join("lock")).unwrap();
+        assert_eq!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) }, 0);
+        file
+    }
+
+    /// Stops the `berth` started as `name` while it tries to take the queue mutex, which the test
+    /// holds. Stopped there, it cannot give up on the mutex, however slowly the test goes on.
+    /// Returns whether that worked before `berth` gave up and ran its command without a slot.
+    fn stop_at_mutex(&self, name: &str) -> bool {
+        let pid = self.children[name].id();
+        let lock = self.slots_dir().join("lock").canonicalize().unwrap();
+        // The directory is unreadable once berth has exited.
+        let at_mutex = || {
+            fs::read_dir(format!("/proc/{pid}/fd")).is_ok_and(|fds| {
+                fds.flatten()
+                    .any(|fd| fs::read_link(fd.path()).is_ok_and(|to| to == lock))
+            })
+        };
+        let too_late = || self.stderr(name).contains("running without one");
+        self.wait_until("berth stops at the queue mutex", || {
+            if !at_mutex() {
+                return too_late();
+            }
+            kill(pid, libc::SIGSTOP);
+            self.wait_until("berth is stopped", || {
+                let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+                let state = stat.rsplit(") ").next().unwrap();
+                state.starts_with(['T', 'Z'])
+            });
+            if !at_mutex() {
+                kill(pid, libc::SIGCONT);
+                return too_late();
+            }
+            true
+        });
+        !too_late()
     }
 
     /// Tickets in the queue directory, live or not.
@@ -398,6 +443,44 @@ fn shared_command_runs_anyway_after_the_wait_limit_even_behind_a_measurement() {
     }
 }
 
+// @mara verifies REQ-QUEUE-ORDER
+#[test]
+fn a_measurement_does_not_wait_for_commands_outside_the_queue() {
+    let mut env = Env::new("slots = 1\nwait_exclusive_secs = 120\n");
+    let mutex = env.hold_queue();
+    env.spawn_holder("failed", &[]);
+    env.wait_started("failed");
+    drop(mutex);
+    let stderr = env.stderr("failed");
+    assert!(stderr.contains("running without a slot"), "{stderr}");
+
+    let script = format!(
+        "echo start bypass >> log; {}; echo end bypass >> log",
+        gate_loop("gate.bypass")
+    );
+    let mut command = env.berth(&["sh", "-c", &script]);
+    command.env("BERTH_BYPASS", "1");
+    env.spawn_command("bypass", &mut command);
+    env.wait_started("bypass");
+
+    let script = format!(
+        "echo start bytes >> log; {}; echo end bytes >> log",
+        gate_loop("gate.bytes")
+    );
+    let mut command = env.berth(&["sh", "-c", &script]);
+    command.arg(OsStr::from_bytes(b"\xff"));
+    env.spawn_command("bytes", &mut command);
+    env.wait_started("bytes");
+
+    let out = env.output(&["-x", "true"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    for name in ["failed", "bypass", "bytes"] {
+        assert!(!env.logged(&format!("end {name}")));
+        env.release(name);
+        assert!(env.wait_exit(name).success());
+    }
+}
+
 // @mara verifies REQ-QUEUE-FAILURE
 #[test]
 fn exclusive_command_gives_up_after_its_wait_limit_without_running() {
@@ -420,6 +503,7 @@ fn exclusive_command_gives_up_after_its_wait_limit_without_running() {
     env.release("h");
 }
 
+// @mara verifies REQ-SLOT-RELEASE
 #[test]
 fn killed_waiter_leaves_the_queue() {
     let mut env = Env::new("slots = 1\nwait_shared_secs = 120\n");
@@ -506,6 +590,7 @@ fn bypass_runs_directly_without_queue_or_messages() {
     env.release("h");
 }
 
+// @mara verifies REQ-SIGNALS
 #[test]
 fn signals_sent_to_berth_reach_the_command() {
     let mut env = Env::new("");
@@ -529,12 +614,19 @@ fn signals_sent_to_berth_reach_the_command() {
     }
 }
 
+// @mara verifies REQ-SIGNALS
 #[test]
 fn signal_while_waiting_ends_berth_and_leaves_no_queue_entry() {
     let mut env = Env::new("slots = 1\nwait_shared_secs = 120\n");
     env.spawn_holder("h", &[]);
     env.wait_started("h");
-    for (name, signal) in [("int", libc::SIGINT), ("term", libc::SIGTERM)] {
+    let signals = [
+        ("int", libc::SIGINT),
+        ("term", libc::SIGTERM),
+        ("hup", libc::SIGHUP),
+        ("quit", libc::SIGQUIT),
+    ];
+    for (name, signal) in signals {
         let pid = env.spawn_logger(name, &[]);
         env.wait_stderr(name, "position 1 in the queue");
         assert_eq!(env.ticket_files().len(), 2);
@@ -545,8 +637,79 @@ fn signal_while_waiting_ends_berth_and_leaves_no_queue_entry() {
         assert_eq!(env.ticket_files().len(), 1);
     }
     env.release("h");
-    assert!(!env.logged("start int"));
-    assert!(!env.logged("start term"));
+    assert!(env.wait_exit("h").success());
+    for (name, _) in signals {
+        assert!(!env.logged(&format!("start {name}")));
+    }
+}
+
+// @mara verifies REQ-SIGNALS
+/// `berth` looks for signals between two looks at the queue. One that arrives while it takes the
+/// queue mutex comes too late if that look ends the wait, with a slot or at the wait limit.
+#[test]
+fn a_signal_that_comes_too_late_to_end_the_wait_reaches_the_command() {
+    // The missing program shows that berth went on to start the command, the loop that the
+    // command received the signal. The loop also ends with the test, unlike a long sleep, which
+    // would outlive a killed berth that had no scope.
+    let endless = gate_loop("gate.never");
+    let commands = [
+        (&["/nonexistent/command"][..], 127),
+        (&["sh", "-c", &endless], 128 + libc::SIGTERM),
+    ];
+    for (command, code) in commands {
+        for granted in [true, false] {
+            // On a slow machine berth can give up before the test has stopped it; then a longer
+            // limit is due.
+            let mut limit = if granted { 120 } else { 1 };
+            let (mut env, pid, mutex) = loop {
+                let mut env = Env::new(&format!("slots = 1\nwait_shared_secs = {limit}\n"));
+                env.spawn_holder("h", &[]);
+                env.wait_started("h");
+                let pid = env.spawn("w", command);
+                env.wait_stderr("w", "position 1 in the queue");
+                let mutex = env.hold_queue();
+                if granted {
+                    env.release("h");
+                    assert!(env.wait_exit("h").success());
+                }
+                if env.stop_at_mutex("w") {
+                    break (env, pid, mutex);
+                }
+                assert!(limit < 16, "{}", env.stderr("w"));
+                limit *= 4;
+            };
+            kill(pid, libc::SIGTERM);
+            drop(mutex);
+            kill(pid, libc::SIGCONT);
+
+            let status = env.wait_exit("w");
+            let stderr = env.stderr("w");
+            assert_eq!(status.code(), Some(code), "{command:?}: {stderr}");
+            assert_eq!(stderr.contains("running without one"), !granted, "{stderr}");
+        }
+    }
+}
+
+// @mara verifies REQ-SIGNALS
+#[test]
+fn an_ignored_signal_stays_ignored_while_waiting_and_for_the_command() {
+    let mut env = Env::new("slots = 1\nwait_shared_secs = 120\n");
+    env.spawn_holder("h", &[]);
+    env.wait_started("h");
+    let mut command = env.berth(&["sh", "-c", "kill -HUP $$; echo survived"]);
+    // As `nohup` does. SAFETY: signal(2) is async-signal-safe.
+    unsafe {
+        command.pre_exec(|| {
+            libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    let pid = env.spawn_command("w", &mut command);
+    env.wait_stderr("w", "position 1 in the queue");
+    kill(pid, libc::SIGHUP);
+    env.release("h");
+    assert!(env.wait_exit("w").success(), "{}", env.stderr("w"));
+    assert_eq!(env.read("w.out"), "survived\n");
 }
 
 fn status_json(env: &Env) -> serde_json::Value {
@@ -738,6 +901,7 @@ mod needs_user_bus {
         );
     }
 
+    // @mara verifies REQ-SLOT-RELEASE
     #[test]
     fn killed_holder_frees_its_slot() {
         require_user_bus();
@@ -750,12 +914,16 @@ mod needs_user_bus {
         assert!(env.wait_exit("w").success());
         // The command of the killed berth still runs, but holds no slot.
         assert!(!env.logged("end h"));
-        let out = env.output(&["true"]);
-        assert!(out.status.success());
-        assert_eq!(text(&out.stderr), "");
+        for args in [&["true"][..], &["-x", "true"]] {
+            let out = env.output(args);
+            assert!(out.status.success());
+            assert_eq!(text(&out.stderr), "");
+        }
+        assert!(!env.logged("end h"));
         env.release("h");
     }
 
+    // @mara verifies REQ-SLOT-RELEASE
     #[test]
     fn daemon_left_behind_by_the_command_holds_no_slot() {
         require_user_bus();

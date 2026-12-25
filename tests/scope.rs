@@ -306,6 +306,7 @@ mod needs_user_bus {
         assert!(grandparent(&alpha).ends_with(format!("{}.slice", s.slice)));
     }
 
+    // @mara verifies REQ-SLICE-LIMITS
     #[test]
     fn slice_limits_follow_the_configuration() {
         require_user_bus();
@@ -374,6 +375,61 @@ cpu_weight = 50
         assert_cgroup_file(&parent, "memory.max", &(4 * GIB).to_string());
     }
 
+    // @mara verifies REQ-SLICE-LIMITS
+    /// The first command under a configuration runs with its limits. It looks for them itself, because
+    /// a check after its exit would also pass if they came too late.
+    #[test]
+    fn slice_limits_hold_while_the_first_command_runs() {
+        require_user_bus();
+        let s = Sandbox::new("during");
+        s.config(&format!(
+            r#"{TOP_LEVEL}
+memory_high = "2G"
+memory_max = "3G"
+[project.alpha]
+cpu_weight = 300
+memory_high = "1G"
+"#
+        ));
+        let want = format!("300 {} {} {}", GIB, 2 * GIB, 3 * GIB);
+        // systemd applies new properties to the cgroup shortly after it answers the request.
+        let script = format!(
+            r#"slice=/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup); slice=${{slice%/*}}
+for _ in $(seq 150); do
+  have=$(cat "$slice/cpu.weight" "$slice/memory.high" "$slice/../memory.high" "$slice/../memory.max" | xargs)
+  [ "$have" = "{want}" ] && break
+  sleep 0.02
+done
+echo "$have""#
+        );
+        let (out, _) = s.sh(&s.dir("alpha", true), &script);
+        assert_eq!(stderr(&out), "");
+        assert_eq!(stdout(&out).trim(), want);
+    }
+
+    // @mara verifies REQ-SLICE-LIMITS
+    /// systemd accepts CPU weights up to 10000.
+    #[test]
+    fn a_refused_limit_is_reported_once_and_the_command_runs_in_its_scope() {
+        require_user_bus();
+        let s = Sandbox::new("refused");
+        s.config(&format!("{TOP_LEVEL}[project.alpha]\ncpu_weight = 20000\n"));
+        let (out, pid) = s.sh(&s.dir("alpha", true), "cat /proc/self/cgroup; exit 3");
+        let err = stderr(&out);
+        assert_eq!(out.status.code(), Some(3), "{err}");
+        assert_eq!(err.lines().count(), 1, "{err}");
+        assert!(
+            err.starts_with("berth: slice limits not applied: "),
+            "{err}"
+        );
+        assert!(
+            stdout(&out).contains(&format!("/berth-{pid}-")),
+            "{}",
+            stdout(&out)
+        );
+    }
+
+    // @mara verifies REQ-SLICE-LIMITS
     /// Inside a slice listed in `nest_under`, berth's slices are children of it; berth leaves that
     /// slice's own limits alone and puts its ceilings on its own parent slice.
     #[test]

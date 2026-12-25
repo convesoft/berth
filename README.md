@@ -65,8 +65,9 @@ Agent hooks always use their own [JSON protocol](#hook).
 
 - The command runs unchanged: same arguments, working directory, stdin, stdout and stderr, and
   `berth` exits with the command's exit status (128 + signal number if a signal killed it).
-  SIGINT, SIGTERM, SIGHUP and SIGQUIT sent to `berth` reach the command. `berth` stays the
-  parent of the command and creates no session or process group, so a signal to the process
+  SIGINT, SIGTERM, SIGHUP and SIGQUIT sent to `berth` reach the command or end the wait for a
+  slot, unless the caller ignores them, as `nohup` does with SIGHUP, or blocks them. `berth` stays
+  the parent of the command and creates no session or process group, so a signal to the process
   group reaches both. Where it has no slot to hold (`BERTH_BYPASS`, a nested call, an invalid
   configuration) it replaces itself with the command. Everything `berth` itself prints goes to
   stderr and starts with `berth:`.
@@ -79,7 +80,10 @@ Agent hooks always use their own [JSON protocol](#hook).
 At most `slots` heavy commands run at once machine-wide; the rest wait in arrival order. A waiting
 command prints its queue position on stderr when it starts waiting and whenever the position
 changes (`berth: waiting for a slot, position 2 in the queue`). A signal that ends `berth` while
-it waits leaves the queue at once.
+it waits leaves the queue at once. If the signal arrives as the wait ends for another reason (a
+slot is free, the wait limit is over or the queue fails), the command may still start. `berth`
+then passes on the signal, or only one of them if several arrived, unless the command has already
+finished.
 
 A nested call takes no second slot: in `berth pnpm test`, where pnpm runs nx and nx runs
 `berth cargo build`, the inner `berth` inherits the slot of the outer one and runs at once. The
@@ -87,9 +91,11 @@ outer `berth` tells its command its slot in `BERTH_SLOT`; the inner one checks t
 still held by a live `berth` that runs a command, so a stale or copied value grants nothing.
 
 Slots are kernel locks (`flock`) on files in the runtime directory. The kernel releases them when
-the holding process dies, so a killed agent never holds a slot. There is no daemon. The lock is on
-a close-on-exec descriptor of `berth` itself, so a daemon that the command leaves behind (the
-sccache server, the Nx daemon) holds no slot. `src/slots.rs` describes the queue.
+the holding process dies, so a killed agent never holds a slot. If only `berth` is killed, its
+command may keep running without a slot, and a measurement does not wait for it. There is no
+daemon. The lock is on a close-on-exec descriptor of `berth` itself, so a daemon that the command
+leaves behind (the sccache server, the Nx daemon) holds no slot. `src/slots.rs` describes the
+queue.
 
 `berth status` shows the slots, who holds each (pid, for how long, the command) and the queue in
 order, including exclusive commands that run or wait. It takes no lock and never waits.
@@ -100,6 +106,11 @@ A measurement (`--exclusive`) goes to the front of the queue, blocks new heavy c
 starting, waits until the running ones have finished, and then runs alone. Several measurements
 run one after another in arrival order. A nested `berth --exclusive` runs at once inside the slot
 of the outer command; inside a shared slot it says on stderr that it does not run exclusively.
+
+A measurement waits only for commands in the queue. It cannot see one that runs outside it, for
+example with `BERTH_BYPASS=1`, with an argument that is not valid UTF-8, after a failure of the
+configuration or the queue, or after its `berth` was killed. It also skips a command whose queue
+file in the runtime directory it cannot read, for example because of an unusual umask.
 
 ### Wait limits
 
@@ -150,8 +161,10 @@ placements; nested, T3 Code's ceilings apply as well. Weights matter only under 
 project that is alone gets every core. There is no per-command CPU cap. `berth` sets these values
 at run time, as `systemctl set-property --runtime` does (they last until the user manager
 restarts), and only when the slices' cgroup files show other values, so the usual command starts
-one `busctl` and no more: a changed configuration takes effect on the next command, and a removed
-value returns to systemd's default.
+one `busctl` and no more: a changed configuration takes effect with the next call of `berth`, and a
+removed value returns to systemd's default. `berth` reads the configuration before it waits for a
+slot, so a command that was called before the change and starts after it sets the older values
+again, until the next call.
 
 A command that leaves processes behind (a daemon it started) leaves them in its scope, which stays
 until they exit. Like the command, they are no longer in the agent's own scope.

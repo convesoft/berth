@@ -19,7 +19,10 @@ See [wait limits](../README.md#wait-limits) before setting a command timeout.
 | Contributes to | [GOAL-SHARED-MACHINE](product.mara.md#01M9T4WHM56TGHD87PXD1X6WN5) |
 
 Berth grants at most `slots` shared slots at once. A waiting exclusive command
-blocks new shared grants and starts only after running commands finish.
+blocks new shared grants and starts only after every running command in the queue
+finishes, including one past its wait limit. A command is in the queue while its
+`berth` is alive and holds a readable ticket. A command that Berth runs directly has none,
+for example with `BERTH_BYPASS=1` or after configuration or queue access failed.
 Within each mode, Berth grants slots in arrival order.
 
 ---
@@ -105,3 +108,63 @@ It runs the command once outside the scope and returns the command's status.
 `--no-cache` and `BERTH_NO_CACHE=1` disable the sccache wrapper and tell Nx
 to skip its cache. The command keeps its queue and scope rules. Nested calls
 inherit the cache settings.
+
+---
+
+<a id="01MAPW9P64QCGFKK60AWR3FH1G"></a>
+
+### Free the slot when Berth is killed
+
+| Type | Requirement |
+| --- | --- |
+| ID | REQ-SLOT-RELEASE |
+| Status | Accepted |
+| Enforcement | Behavioral |
+| Contributes to | [GOAL-SHARED-MACHINE](product.mara.md#01M9T4WHM56TGHD87PXD1X6WN5) |
+
+If `berth` is killed, its slot or its place in the queue is free at once. Its
+command may keep running without a slot, and a measurement does not wait for it.
+A process that a finished command leaves behind holds no slot.
+
+---
+
+<a id="01MAPW9P8VKXMQZ78D28MN1T4H"></a>
+
+### Apply limits only to Berth's own slices
+
+| Type | Requirement |
+| --- | --- |
+| ID | REQ-SLICE-LIMITS |
+| Status | Accepted |
+| Enforcement | Behavioral |
+| Contributes to | [GOAL-SHARED-MACHINE](product.mara.md#01M9T4WHM56TGHD87PXD1X6WN5) |
+
+Before a command starts in its systemd scope, Berth sets the configured CPU
+weight and soft memory ceiling on the project's slice, and the ceilings for all
+heavy work on the parent slice. It uses the configuration from when `berth` was
+called, before any wait. A changed or removed value takes effect with the next
+call, until a command that was called earlier starts and sets the older values
+again. If systemd refuses a value, Berth reports it once and runs the command in
+its scope anyway. Berth never changes a slice it nests under.
+
+---
+
+<a id="01MAPW9PAW88Q8MJSK08Z0XJHM"></a>
+
+### Pass signals on to the command
+
+| Type | Requirement |
+| --- | --- |
+| ID | REQ-SIGNALS |
+| Status | Accepted |
+| Enforcement | Behavioral |
+| Contributes to | [GOAL-AGENT-CONTROL](product.mara.md#01M9T4WTFT353FVQVT65V76B60) |
+
+SIGINT, SIGTERM, SIGHUP, and SIGQUIT sent to `berth` reach the running command.
+While `berth` waits for a slot, the signal ends the wait, removes its place in
+the queue, and the command does not start. If the signal arrives as the wait
+ends for another reason, the command may still start, with or without a slot.
+Berth then passes on the signal, or only one of them if several arrived, unless
+the command has already finished. None of this holds for a signal that the
+caller of `berth` ignores or blocks. An ignored signal stays ignored for the
+command too.
