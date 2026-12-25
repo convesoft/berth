@@ -648,11 +648,13 @@ fn signal_while_waiting_ends_berth_and_leaves_no_queue_entry() {
 /// queue mutex, for a slot or at the wait limit, comes too late to end the wait.
 #[test]
 fn a_signal_that_comes_too_late_to_end_the_wait_reaches_the_command() {
-    // The missing program shows that berth went on to start the command, the sleep that the
-    // command received the signal.
+    // The missing program shows that berth went on to start the command, the loop that the
+    // command received the signal. The loop also ends with the test, unlike a long sleep, which
+    // would outlive a killed berth that had no scope.
+    let endless = gate_loop("gate.never");
     let commands = [
         (&["/nonexistent/command"][..], 127),
-        (&["sleep", "120"], 128 + libc::SIGTERM),
+        (&["sh", "-c", &endless], 128 + libc::SIGTERM),
     ];
     for (command, code) in commands {
         for granted in [true, false] {

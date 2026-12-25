@@ -81,8 +81,9 @@ At most `slots` heavy commands run at once machine-wide; the rest wait in arriva
 command prints its queue position on stderr when it starts waiting and whenever the position
 changes (`berth: waiting for a slot, position 2 in the queue`). A signal that ends `berth` while
 it waits leaves the queue at once. If the signal arrives as the wait ends for another reason (a
-slot is free, the wait limit is over or the queue fails), the command may still start, and then
-receives the signal, or only one of them if several arrive.
+slot is free, the wait limit is over or the queue fails), the command may still start. `berth`
+then passes on the signal, or only one of them if several arrived, unless the command has already
+finished.
 
 A nested call takes no second slot: in `berth pnpm test`, where pnpm runs nx and nx runs
 `berth cargo build`, the inner `berth` inherits the slot of the outer one and runs at once. The

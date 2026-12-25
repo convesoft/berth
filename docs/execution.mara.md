@@ -161,7 +161,8 @@ command in its scope anyway. Berth never changes a slice it nests under.
 SIGINT, SIGTERM, SIGHUP, and SIGQUIT sent to `berth` reach the running command.
 While `berth` waits for a slot, the signal ends the wait, removes its place in
 the queue, and the command does not start. If the signal arrives as the wait
-ends for another reason, the command may still start, with or without a slot,
-and then receives the signal. If several arrive then, it may receive only one of
-them. None of this holds for a signal that the caller of `berth` ignores or
-blocks. An ignored signal stays ignored for the command too.
+ends for another reason, the command may still start, with or without a slot.
+Berth then passes on the signal, or only one of them if several arrived, unless
+the command has already finished. None of this holds for a signal that the
+caller of `berth` ignores or blocks. An ignored signal stays ignored for the
+command too.
