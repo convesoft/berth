@@ -12,7 +12,7 @@ Build with `cargo build --locked`.
 
 | Name | Tools and environment | Duration | Tests run | Report format and path if any |
 | --- | --- | --- | --- | --- |
-| `test` | cargo-nextest and a systemd user manager. Some tests also need sccache or Codex. | 5 s, or 9 s with sccache | 185 | JUnit in `target/nextest/default/junit.xml` |
+| `test` | cargo-nextest and a systemd user manager. Some tests also need sccache or Codex. | 5 s, or 9 s with sccache | 186 | JUnit in `target/nextest/default/junit.xml` |
 | `check` | rustfmt and Clippy: formatting and lints. | Under 1 s | None | None |
 | `check:assumptions` | `mara` with the cached Rust grammar, and `zban`. | Under 1 s | None | None |
 | `verify:npm` | Node 24 or later and npm on Linux x64 or arm64: release build, packages and an offline install. | 14 s | A smoke test | None |
@@ -85,11 +85,14 @@ mara query gate tests-passed --id REQ-QUEUE-ORDER --input test_case=@target/case
 ## Verification and delivery
 
 - Use [.agents/skills/verify-berth/SKILL.md](.agents/skills/verify-berth/SKILL.md) for CLI and hook checks.
+- For changed paths, `mara query view affected-tests --input path=<path>` lists the files that
+  test their contracts. Also run `verify:npm` for `npm/`, `Cargo.toml` and `Cargo.lock`.
+- For changes to the queue in `src/slots.rs` or to file writes in `src/install/`, show that a
+  test fails without the changed guard. A passing suite alone does not prove either.
 - Run `check:assumptions`. Use `mara query view enforcement-map` to review coverage. On a
   new machine, first cache the pinned Rust grammar with `mara code add rust`.
 - Keep unit tests beside the code and process-level tests in `tests/`. Run `check`
-  and `test`. For packaging changes also run `verify:npm`. Report results, skipped checks and
-  any material assumptions.
+  and `test`. Report results, skipped checks and any material assumptions.
 - Commit scoped changes with conventional subjects on a feature branch. By default, push the
   feature branch and open or update a PR against `convesoft/berth`'s `main`, without asking.
   Respect requests to keep work local. Never push directly to `main` or rewrite shared
