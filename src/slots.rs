@@ -21,6 +21,8 @@
 //!   each kind in arrival order. An exclusive ticket starts when it is first and nothing runs (no
 //!   `R` and no `O`). A shared ticket starts when there is no exclusive ticket at all and it is
 //!   among the first `slots - running shared` shared waiters. `O` tickets hold no slot.
+//! - A ticket that cannot be read may belong to a running command, so an exclusive ticket does not
+//!   start beside one: its `berth` fails instead. Shared commands fail open and ignore it.
 //! - A waiter polls: every `POLL` it rescans without the mutex to update the position it prints,
 //!   and takes the mutex only to start, to give up or to go over its wait limit. Polling is also
 //!   what notices a holder that died, since nothing signals that a lock went away.
@@ -34,7 +36,7 @@ use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime};
@@ -108,7 +110,10 @@ impl Ticket {
             .open(&temporary)?;
         let name = format!("{seq}-{pid}");
         let path = dir.join(&name);
-        let created = flock(&file, libc::LOCK_EX | libc::LOCK_NB)
+        // The umask may have taken away the right to read it, which every other `berth` needs.
+        let created = file
+            .set_permissions(fs::Permissions::from_mode(0o644))
+            .and_then(|()| flock(&file, libc::LOCK_EX | libc::LOCK_NB))
             .and_then(|()| (&file).write_all(&encode(state, exclusive, command)))
             .and_then(|()| fs::rename(&temporary, &path));
         if let Err(e) = created {
@@ -196,8 +201,11 @@ fn enqueue(
     command: &str,
 ) -> Result<(Ticket, Option<String>), String> {
     let _mutex = lock_queue(dir)?;
-    let (mut entries, last) =
-        scan(dir, true).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+    let Scan {
+        mut entries,
+        last,
+        unreadable,
+    } = scan(dir, true).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
     let seq = last + 1;
     entries.push(Entry {
         seq,
@@ -208,6 +216,12 @@ fn enqueue(
         since: None,
     });
     let start = may_start(&entries, seq, slots);
+    if start
+        && exclusive
+        && let Some(why) = unreadable
+    {
+        return Err(why);
+    }
     let state = if start {
         State::Running
     } else {
@@ -235,24 +249,27 @@ fn wait(
             return Outcome::Interrupted(signal);
         }
         let overdue = started.elapsed() >= limit;
-        let mut entries = scan(dir, false).map(|(e, _)| e).unwrap_or_default();
+        let mut entries = scan(dir, false).unwrap_or_default().entries;
         let gone = !entries.iter().any(|e| e.seq == ticket.seq);
         if overdue || gone || may_start(&entries, ticket.seq, slots) {
             let mutex = lock_queue(dir).ok();
             if mutex.is_some() {
-                entries = match scan(dir, true) {
-                    Ok((entries, _)) => entries,
+                let found = match scan(dir, true) {
+                    Ok(found) => found,
                     Err(e) => {
                         return Outcome::Failed(format!("cannot read {}: {e}", dir.display()));
                     }
                 };
+                entries = found.entries;
                 if !entries.iter().any(|e| e.seq == ticket.seq) {
-                    return Outcome::Failed(format!(
-                        "the queue entry {} disappeared",
-                        ticket.path.display()
-                    ));
+                    return Outcome::Failed(found.unreadable.unwrap_or_else(|| {
+                        format!("the queue entry {} disappeared", ticket.path.display())
+                    }));
                 }
                 if may_start(&entries, ticket.seq, slots) {
+                    if exclusive && let Some(why) = found.unreadable {
+                        return Outcome::Failed(why);
+                    }
                     return switch(ticket, State::Running);
                 }
             }
@@ -351,7 +368,7 @@ pub fn holder() -> Option<Holder> {
     if !is_held(&file).ok()? {
         return None;
     }
-    let entry = read_entry(&file, seq, pid)?;
+    let entry = read_entry(&file, seq, pid).ok()?;
     (entry.state != State::Waiting).then_some(Holder {
         pid,
         exclusive: entry.exclusive,
@@ -382,7 +399,7 @@ pub fn status(format: Format) -> ExitCode {
     };
     let dir = runtime.join("slots");
     let entries = match scan(&dir, false) {
-        Ok((entries, _)) => entries,
+        Ok(found) => found.entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
         Err(e) => {
             let error = format!("cannot read {}: {e}", dir.display());
@@ -648,11 +665,12 @@ fn parse_name(name: &str) -> Option<(u64, u32)> {
     Some((seq.parse().ok()?, pid.parse().ok()?))
 }
 
-fn read_entry(mut file: &File, seq: u64, pid: u32) -> Option<Entry> {
+fn read_entry(mut file: &File, seq: u64, pid: u32) -> io::Result<Entry> {
     let mut content = Vec::with_capacity(128);
-    file.read_to_end(&mut content).ok()?;
-    let (state, exclusive, command) = decode(&content)?;
-    Some(Entry {
+    file.read_to_end(&mut content)?;
+    let (state, exclusive, command) =
+        decode(&content).ok_or_else(|| io::Error::other("not a queue entry"))?;
+    Ok(Entry {
         seq,
         pid,
         state,
@@ -662,13 +680,24 @@ fn read_entry(mut file: &File, seq: u64, pid: u32) -> Option<Entry> {
     })
 }
 
-/// The live tickets in `dir` in arrival order, and the highest seq of any ticket file there.
-/// With `sweep`, which needs the queue mutex, the files of dead processes are deleted.
-fn scan(dir: &Path, sweep: bool) -> io::Result<(Vec<Entry>, u64)> {
+#[derive(Default)]
+struct Scan {
+    /// The live tickets in arrival order.
+    entries: Vec<Entry>,
+    /// The highest seq of any ticket file.
+    last: u64,
+    /// Why a ticket that may be live is missing from `entries`, if one is.
+    unreadable: Option<String>,
+}
+
+/// Reads the tickets in `dir`. With `sweep`, which needs the queue mutex, the files of dead
+/// processes are deleted.
+fn scan(dir: &Path, sweep: bool) -> io::Result<Scan> {
     let mut entries = Vec::new();
     let mut last = 0;
+    let mut unreadable = None;
     for item in fs::read_dir(dir)? {
-        let Ok(item) = item else { continue };
+        let item = item?;
         let file_name = item.file_name();
         let Some(name) = file_name.to_str() else {
             continue;
@@ -684,25 +713,30 @@ fn scan(dir: &Path, sweep: bool) -> io::Result<(Vec<Entry>, u64)> {
             continue;
         };
         last = last.max(seq);
-        let Ok(file) = File::open(item.path()) else {
-            continue;
-        };
-        match is_held(&file) {
-            Ok(true) => {}
-            Ok(false) => {
-                if sweep {
-                    let _ = fs::remove_file(item.path());
-                }
-                continue;
+        let entry = File::open(item.path()).and_then(|file| {
+            if is_held(&file)? {
+                return read_entry(&file, seq, pid).map(Some);
             }
-            Err(_) => continue,
-        }
-        if let Some(entry) = read_entry(&file, seq, pid) {
-            entries.push(entry);
+            if sweep {
+                let _ = fs::remove_file(item.path());
+            }
+            Ok(None)
+        });
+        match entry {
+            Ok(entry) => entries.extend(entry),
+            // Its command ended after the directory was read.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                unreadable = Some(format!("cannot read {}: {e}", item.path().display()));
+            }
         }
     }
     entries.sort_by_key(|e| e.seq);
-    Ok((entries, last))
+    Ok(Scan {
+        entries,
+        last,
+        unreadable,
+    })
 }
 
 /// Takes the queue mutex, creating the queue directory if needed. Dropping the file releases it.

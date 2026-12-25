@@ -590,6 +590,114 @@ fn a_measurement_does_not_wait_for_commands_outside_the_queue() {
     }
 }
 
+/// A measurement in `env` refuses to run, because it cannot read the ticket `name`.
+fn assert_refused_for_ticket(env: &Env, out: &Output, name: &str) {
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(75), "{stderr}");
+    let ticket = env.slots_dir().join(name);
+    let start = format!("berth: cannot read {}: ", ticket.display());
+    assert!(stderr.starts_with(&start), "{stderr}");
+    assert!(
+        stderr.ends_with("; an exclusive command does not run unguarded\n"),
+        "{stderr}"
+    );
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    assert!(!env.path("ran").exists());
+}
+
+// @mara verifies REQ-QUEUE-ORDER
+#[test]
+fn a_measurement_without_descriptors_for_the_tickets_does_not_run() {
+    let mut env = Env::new("slots = 2\n");
+    env.spawn_holder("h", &[]);
+    env.wait_started("h");
+    let mut command = env.berth(&["-x", "touch", "ran"]);
+    // Enough for the standard streams, the queue mutex and the directory, but for no ticket.
+    let limit = libc::rlimit {
+        rlim_cur: 5,
+        rlim_max: 5,
+    };
+    unsafe {
+        command.pre_exec(move || match libc::setrlimit(libc::RLIMIT_NOFILE, &limit) {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        });
+    }
+    let out = command.stdin(Stdio::null()).output().unwrap();
+    assert_refused_for_ticket(&env, &out, &env.ticket_files()[0]);
+    assert!(!env.logged("end h"));
+    env.release("h");
+    assert!(env.wait_exit("h").success());
+}
+
+/// Root can read any file.
+mod needs_non_root {
+    use super::*;
+
+    // @mara verifies REQ-QUEUE-ORDER
+    #[test]
+    fn a_measurement_waits_for_a_command_with_an_unusual_umask() {
+        require_non_root();
+        let mut env = Env::new("slots = 2\nwait_exclusive_secs = 1\n");
+        // Only the ticket is created under the umask.
+        drop(env.hold_queue());
+        fs::write(env.path("log"), "").unwrap();
+        let script = format!("echo start h >> log; {}", gate_loop("gate.h"));
+        let mut command = env.berth(&["sh", "-c", &script]);
+        unsafe {
+            command.pre_exec(|| {
+                libc::umask(0o477);
+                Ok(())
+            });
+        }
+        env.spawn_command("h", &mut command);
+        env.wait_started("h");
+
+        let out = env.output(&["-x", "touch", "ran"]);
+        let stderr = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(75), "{stderr}");
+        assert!(
+            stderr.contains("waiting for 1 running command to finish"),
+            "{stderr}"
+        );
+        assert!(!env.path("ran").exists());
+
+        env.release("h");
+        assert!(env.wait_exit("h").success());
+        assert!(env.output(&["-x", "true"]).status.success());
+    }
+
+    // @mara verifies REQ-QUEUE-ORDER
+    #[test]
+    fn a_measurement_does_not_start_beside_a_ticket_it_cannot_read() {
+        require_non_root();
+        let mut env = Env::new("slots = 2\nwait_exclusive_secs = 120\n");
+        env.spawn_holder("hidden", &[]);
+        env.wait_started("hidden");
+        let name = env.ticket_files().remove(0);
+        let hide = fs::Permissions::from_mode(0o000);
+        fs::set_permissions(env.slots_dir().join(&name), hide).unwrap();
+
+        let out = env.output(&["-x", "touch", "ran"]);
+        assert_refused_for_ticket(&env, &out, &name);
+        assert!(env.output(&["true"]).status.success());
+
+        // Also when it had to wait for another command first.
+        env.spawn_holder("seen", &[]);
+        env.wait_started("seen");
+        env.spawn("x", &["-x", "touch", "ran"]);
+        env.wait_stderr("x", "waiting for 1 running command to finish");
+        env.release("seen");
+        assert_eq!(env.wait_exit("x").code(), Some(75));
+        assert!(env.stderr("x").contains(&name), "{}", env.stderr("x"));
+        assert!(!env.path("ran").exists());
+
+        env.release("hidden");
+        assert!(env.wait_exit("hidden").success());
+        assert!(env.output(&["-x", "true"]).status.success());
+    }
+}
+
 // @mara verifies REQ-QUEUE-FAILURE
 #[test]
 fn exclusive_command_gives_up_after_its_wait_limit_without_running() {
