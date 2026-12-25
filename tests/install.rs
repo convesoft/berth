@@ -1850,6 +1850,68 @@ fn sync_restores_a_stale_or_non_executable_binary_and_preserves_config() {
     assert_eq!(f.read("config/berth/config.toml"), config);
 }
 
+// @mara verifies REQ-HOOK-SETUP
+/// Linux refuses to write to an executable that is running ("Text file busy"), so setup has to
+/// put the new binary beside the old one and rename it.
+#[test]
+fn sync_replaces_a_binary_that_is_running_a_command() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+    let f = Fixture::new();
+    let bin = f.path("bin/berth");
+    f.write("config/berth/config.toml", "[cache]\nsccache = false\n");
+    assert_ok(&f.run(&["install", "--no-codex"]));
+    // A child does the write: while this process has the binary open for writing, a test in
+    // another thread may fork, and the binary cannot start until that fork has closed it.
+    let stale = Command::new("sh")
+        .args(["-c", "printf 'old version' >> \"$1\"", "sh"])
+        .arg(&bin)
+        .status()
+        .unwrap();
+    assert!(stale.success());
+    assert_ne!(fs::read(&bin).unwrap(), fs::read(BERTH).unwrap());
+
+    // The command runs until its stdin ends, which also happens when this test fails.
+    let mut command = Command::new(&bin);
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("BERTH_") {
+            command.env_remove(key);
+        }
+    }
+    let mut child = command
+        .args(["sh", "-c", "echo started; read -r _; exit 7"])
+        .env("BERTH_CONFIG", f.path("config/berth/config.toml"))
+        .env("BERTH_RUNTIME_DIR", f.path("runtime"))
+        // Without a user bus it needs no scope, and so no slice to clean up.
+        .env("XDG_RUNTIME_DIR", f.path("nowhere"))
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            format!("unix:path={}", f.path("nowhere/bus").display()),
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut started = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut started)
+        .unwrap();
+    assert_eq!(started, "started\n");
+
+    let synced = f.run(&["sync", "--no-codex"]);
+    let ended_early = child.try_wait().unwrap();
+    let _ = child.stdin.take().unwrap().write_all(b"\n");
+    let status = child.wait().unwrap();
+
+    assert_ok(&synced);
+    assert_eq!(ended_early, None, "sync ended the running command");
+    assert_eq!(status.code(), Some(7));
+    assert!(
+        fs::read(&bin).unwrap() == fs::read(BERTH).unwrap(),
+        "sync left the old binary"
+    );
+}
+
 #[test]
 fn setup_reports_broken_links_before_applying_the_plan() {
     for name in [

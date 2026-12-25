@@ -604,6 +604,30 @@ mod needs_t3code_slice {
     }
 }
 
+/// Longest wait for a berth that has to give up on systemd by itself, which takes it 5 s at most.
+const GIVES_UP_WITHIN: Duration = Duration::from_secs(30);
+
+/// The output of `command`, which is killed and fails the test if it runs longer than `limit`.
+/// It must print less than a pipe holds.
+fn output_within(command: &mut Command, limit: Duration) -> Output {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + limit;
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("berth is still running after {limit:?}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    child.wait_with_output().unwrap()
+}
+
 /// Runs `/bin/sh -c <script that counts its runs and exits with 3>` through berth with the
 /// environment changes `env`; asserts that it ran once with its own status, and returns
 /// berth's stderr.
@@ -617,7 +641,7 @@ fn run_once_without_scope(s: &Sandbox, env: &[(&str, String)]) -> String {
     for (key, value) in env {
         command.env(key, value);
     }
-    let out = command.output().unwrap();
+    let out = output_within(&mut command, GIVES_UP_WITHIN);
     assert_eq!(out.status.code(), Some(3));
     assert_eq!(fs::read_to_string(&count).unwrap(), "ran\n");
     assert_eq!(stdout(&out), "");
@@ -678,4 +702,50 @@ fn scope_that_never_arrives_runs_the_command_once() {
             && err.contains("did not move berth there within 1 s"),
         "{err}"
     );
+}
+
+// @mara verifies REQ-SCOPE-FAILURE
+/// The user manager never answers (here a `busctl` that hangs): the same, after 5 seconds, and
+/// berth leaves no `busctl` behind.
+#[test]
+fn unanswered_scope_request_runs_the_command_once() {
+    let s = Sandbox::new("noanswer");
+    let bin = s.dir("hanging-bin", false);
+    let fifo = s.dir.join("hang");
+    let made = Command::new("mkfifo").arg(&fifo).status().unwrap();
+    assert!(made.success());
+    // The stand-in reads from the FIFO until its last writer is gone. That is this test, so the
+    // stand-in ends with it, however the test ends.
+    let writer = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&fifo)
+        .unwrap();
+    let pids = s.dir.join("pids");
+    let script = bin.join("busctl");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho $$ >> '{}'\nread -r _ < '{}'\n",
+            pids.display(),
+            fifo.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let err = run_once_without_scope(&s, &[("PATH", path)]);
+    assert_eq!(
+        err,
+        "berth: running without a systemd scope: systemd did not answer within 5 s\n"
+    );
+    let pids = fs::read_to_string(&pids).unwrap();
+    assert_eq!(pids.lines().count(), 1, "one request: {pids:?}");
+    // Another process may have the pid by now, but not the script on its command line.
+    let running = fs::read_to_string(format!("/proc/{}/cmdline", pids.trim())).unwrap_or_default();
+    assert!(
+        !running.contains(script.to_str().unwrap()),
+        "berth left its busctl running"
+    );
+    drop(writer);
 }
