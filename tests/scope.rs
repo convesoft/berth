@@ -734,10 +734,17 @@ fn unanswered_scope_request_runs_the_command_once() {
     .unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let begun = Instant::now();
     let err = run_once_without_scope(&s, &[("PATH", path)]);
+    let took = begun.elapsed();
     assert_eq!(
         err,
         "berth: running without a systemd scope: systemd did not answer within 5 s\n"
+    );
+    // The upper bound leaves a slow machine as long again to start everything.
+    assert!(
+        (Duration::from_secs(5)..Duration::from_secs(10)).contains(&took),
+        "gave up after {took:?}"
     );
     let pids = fs::read_to_string(&pids).unwrap();
     assert_eq!(pids.lines().count(), 1, "one request: {pids:?}");

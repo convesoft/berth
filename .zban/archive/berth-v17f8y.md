@@ -23,8 +23,8 @@ Two README promises hold today, but breaking either one leaves all 192 tests pas
 ## Summary of Changes
 
 - `unanswered_scope_request_runs_the_command_once` uses a `busctl` that hangs. It checks the one
-  line on stderr, the single run, the exit status, that berth gives up within 30 seconds, and that
-  no `busctl` is left. The stand-in reads a FIFO that the test holds open, so it ends with the
+  line on stderr, the single run, the exit status, that berth gives up after 5 to 10 seconds, and
+  that no `busctl` is left. The stand-in reads a FIFO that the test holds open, so it ends with the
   test. The other tests that run without a scope now have the same 30-second limit.
 - `sync_replaces_a_binary_that_is_running_a_command` syncs while the installed binary runs a
   command. It checks that sync succeeds, that the new binary is in place, and that the command
@@ -41,6 +41,7 @@ Full suite in scratch clones, each with one breakage. Each time only the new tes
 | --- | --- | --- |
 | Deadline check in `read_stderr` removed | `unanswered_scope_request_…` | still running after 30s |
 | `SYSTEMD_TIMEOUT` of 60 s | `unanswered_scope_request_…` | still running after 30s |
+| Deadline of 1 s or 10 s with the same message | `unanswered_scope_request_…` | gave up after 1 s or 10 s |
 | `busctl` not killed on the deadline | `unanswered_scope_request_…` | berth left its busctl running |
 | `write_atomic` writes in place | `sync_replaces_a_binary_…` | Text file busy (os error 26) |
 
