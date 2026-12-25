@@ -15,7 +15,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 const BERTH: &str = env!("CARGO_BIN_EXE_berth");
@@ -314,6 +315,114 @@ fn at_most_slots_commands_run_at_once() {
     }
     assert_eq!(log.len(), 12, "{log:?}");
     assert_eq!(most, 2, "{log:?}");
+}
+
+// @mara verifies REQ-QUEUE-ORDER
+/// Many processes enter, poll and leave the queue at once, so decisions made without the queue
+/// mutex collide. The order of the log proves an overlap: a command logs its start after `berth`
+/// got its slot and its end before `berth` gives the slot up, and appends to one file are ordered.
+/// Two commands that overlap in the log therefore held their slots at the same time, however
+/// slowly the machine runs them.
+#[test]
+fn a_crowd_of_commands_never_exceeds_the_slots_or_overlaps_a_measurement() {
+    const COMMANDS: usize = 100;
+    const CALLERS: usize = 24;
+    const SLOTS: usize = 3;
+    let exclusive = |i: usize| i % 7 == 3;
+    // A broken queue can leave commands waiting for good. A healthy one runs all of them in a
+    // small part of this limit, which each command has to itself.
+    let limit = PATIENCE.as_secs();
+    let env = Env::new(&format!(
+        "slots = {SLOTS}\nwait_shared_secs = {limit}\nwait_exclusive_secs = {limit}\n"
+    ));
+    // Without `busctl` on its PATH berth starts the command at once, outside a scope.
+    let no_busctl = env.path("empty-bin");
+    fs::create_dir(&no_busctl).unwrap();
+    let path = std::env::var_os("PATH").unwrap();
+    let script = r#"PATH=$TEST_PATH; echo "start $1" >> log && sleep "$2" && echo "end $1" >> log"#;
+
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let failures = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..CALLERS {
+            scope.spawn(|| {
+                // The first failure ends the test, so that waits up to the limit do not add up.
+                while !failed.load(Ordering::SeqCst) {
+                    let i = next.fetch_add(1, Ordering::SeqCst);
+                    if i >= COMMANDS {
+                        break;
+                    }
+                    let (id, pause) = (i.to_string(), format!("0.0{}", 10 + i * 11 % 31));
+                    let mut args = if exclusive(i) { vec!["-x"] } else { vec![] };
+                    args.extend(["/bin/sh", "-c", script, "sh", &id, &pause]);
+                    let out = env
+                        .berth(&args)
+                        .env("PATH", &no_busctl)
+                        .env("TEST_PATH", &path)
+                        .stdin(Stdio::null())
+                        .output()
+                        .unwrap();
+                    let stderr = text(&out.stderr);
+                    let no_slot = ["running without one", "running without a slot"]
+                        .iter()
+                        .any(|message| stderr.contains(message));
+                    if no_slot || !out.status.success() {
+                        failed.store(true, Ordering::SeqCst);
+                        failures
+                            .lock()
+                            .unwrap()
+                            .push(format!("command {i}, {}: {stderr}", out.status));
+                    }
+                }
+            });
+        }
+    });
+
+    let log = env.log();
+    let what = |i: usize| format!("{i} ({})", if exclusive(i) { "-x" } else { "shared" });
+    let (mut started, mut ended) = (Vec::new(), Vec::new());
+    let mut running: Vec<usize> = Vec::new();
+    let mut overlaps = Vec::new();
+    for (n, line) in log.iter().enumerate() {
+        let (event, id) = line.split_once(' ').unwrap();
+        let id: usize = id.parse().unwrap();
+        if event == "end" {
+            running.retain(|&r| r != id);
+            ended.push(id);
+            continue;
+        }
+        let allowed = if exclusive(id) {
+            running.is_empty()
+        } else {
+            running.len() < SLOTS && !running.iter().any(|&r| exclusive(r))
+        };
+        if !allowed {
+            let others: Vec<String> = running.iter().map(|&r| what(r)).collect();
+            overlaps.push(format!(
+                "log line {}: {} started while these ran: {}",
+                n + 1,
+                what(id),
+                others.join(", ")
+            ));
+        }
+        running.push(id);
+        started.push(id);
+    }
+    // A command that ran without a slot may overlap others, so its failure comes first.
+    let failures = failures.into_inner().unwrap();
+    assert!(
+        failures.is_empty(),
+        "commands failed or got no slot (wait limit {limit}s):\n{}\nfirst overlap: {:?}",
+        failures.join("\n"),
+        overlaps.first()
+    );
+    assert!(overlaps.is_empty(), "{}", overlaps.join("\n"));
+    started.sort_unstable();
+    ended.sort_unstable();
+    let all: Vec<usize> = (0..COMMANDS).collect();
+    assert_eq!(started, all, "every command starts once");
+    assert_eq!(ended, all, "every command ends once");
 }
 
 // @mara verifies REQ-NESTED-SLOT
