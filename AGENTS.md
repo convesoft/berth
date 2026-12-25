@@ -3,6 +3,35 @@
 Read [README.md](README.md) first. It specifies the CLI and hook behavior. Keep it current
 when the interface changes. Read [RELEASE.md](RELEASE.md) for packaging and publishing work.
 
+## Commands
+
+Run these from the checkout root. [t3.json](t3.json) registers them. Add or change one with
+`/set-up-project-commands`. Durations are on a 32-thread machine after one source file changed.
+
+Build with `cargo build --locked`.
+
+| Name | Tools and environment | Duration | Tests run | Report format and path if any |
+| --- | --- | --- | --- | --- |
+| `test` | cargo-nextest and a systemd user manager. Some tests also need sccache or Codex. | 5 s, or 9 s with sccache | 185 | JUnit in `target/nextest/default/junit.xml` |
+| `check` | rustfmt and Clippy: formatting and lints. | Under 1 s | None | None |
+| `check:assumptions` | `mara` with the cached Rust grammar, and `zban`. | Under 1 s | None | None |
+| `verify:npm` | Node 24 or later and npm on Linux x64 or arm64: release build, packages and an offline install. | 14 s | A smoke test | None |
+
+- Tests that lack sccache, Codex, the user bus or the T3 Code slice return early and count as
+  passed. Add `--success-output immediate` to `test` and search for `skipped` before you rely
+  on them. The only check of `REQ-NO-CACHE` needs sccache, which CI does not install.
+- To gate contracts on the report, run `test` on a clean commit and then these commands.
+  Repeat `--id` for more contracts.
+
+```sh
+cargo metadata --format-version 1 --no-deps > target/metadata.json
+mara results read target/nextest/default/junit.xml --reporter nextest \
+  --cargo-metadata target/metadata.json --candidate "$(git rev-parse HEAD)" \
+  --output target/cases.json
+mara query gate tests-passed --id REQ-QUEUE-ORDER --input test_case=@target/cases.json \
+  --input candidate="$(git rev-parse HEAD)" --complete test_case
+```
+
 ## Issues and contracts
 
 - Search prior work with `zban list --all --search <term>`. Claim or create an issue for
@@ -56,13 +85,11 @@ when the interface changes. Read [RELEASE.md](RELEASE.md) for packaging and publ
 ## Verification and delivery
 
 - Use [.agents/skills/verify-berth/SKILL.md](.agents/skills/verify-berth/SKILL.md) for CLI and hook checks.
-- Run `mara schema validate`, `mara project validate`, and `zban check`. Use
-  `mara query view enforcement-map` to review coverage. On a new machine, first cache the
-  pinned Rust grammar with `mara code add rust`.
-- Keep unit tests beside the code and process-level tests in `tests/`. Run `cargo fmt --check`,
-  `cargo clippy --all-targets -- -D warnings` and `cargo test`. For packaging changes also run
-  `cargo build --release --locked`, `node npm/pack.mjs` and `node npm/smoke.mjs` on Linux.
-  Report results, skipped checks and any material assumptions.
+- Run `check:assumptions`. Use `mara query view enforcement-map` to review coverage. On a
+  new machine, first cache the pinned Rust grammar with `mara code add rust`.
+- Keep unit tests beside the code and process-level tests in `tests/`. Run `check`
+  and `test`. For packaging changes also run `verify:npm`. Report results, skipped checks and
+  any material assumptions.
 - Commit scoped changes with conventional subjects on a feature branch. By default, push the
   feature branch and open or update a PR against `convesoft/berth`'s `main`, without asking.
   Respect requests to keep work local. Never push directly to `main` or rewrite shared

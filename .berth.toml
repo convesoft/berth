@@ -5,6 +5,7 @@ skip = [
 shared = [
   "cargo {build,b,check,c,clippy,test,t,doc,d,rustc,run,r}",
   "cargo nextest run",
+  "scripts/{check,verify-npm}.sh",
 ]
 
 exclusive = [
