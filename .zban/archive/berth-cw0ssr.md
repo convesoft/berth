@@ -14,7 +14,8 @@ and test query. The lean template leaves them to each project.
 ## Summary of Changes
 
 Ran `mara code add rust`, which pinned both in `.mara/config.toml`. Code links now
-name the declaration that owns each marker. AGENTS.md says to cache the grammar on
+name the declaration that owns the marker, except the one above `impl Format` in
+`src/ui.rs`, which resolves to the file. AGENTS.md says to cache the grammar on
 a new machine. Rust is the only language with `@mara` markers, so no other
 language needs a pin.
 
