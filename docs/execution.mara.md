@@ -19,8 +19,8 @@ See [wait limits](../README.md#wait-limits) before setting a command timeout.
 | Contributes to | [GOAL-SHARED-MACHINE](product.mara.md#01M9T4WHM56TGHD87PXD1X6WN5) |
 
 Berth grants at most `slots` shared slots at once. A waiting exclusive command
-blocks new shared grants and starts only after running commands finish.
-Within each mode, Berth grants slots in arrival order.
+blocks new shared grants and starts only after the commands of all live `berth`
+processes finish. Within each mode, Berth grants slots in arrival order.
 
 ---
 
@@ -120,8 +120,8 @@ inherit the cache settings.
 | Contributes to | [GOAL-SHARED-MACHINE](product.mara.md#01M9T4WHM56TGHD87PXD1X6WN5) |
 
 If `berth` is killed, its slot or its place in the queue is free at once. Its
-command may keep running without a slot. A process that a finished command
-leaves behind holds no slot.
+command may keep running without a slot, and a measurement does not wait for it.
+A process that a finished command leaves behind holds no slot.
 
 ---
 
@@ -136,10 +136,11 @@ leaves behind holds no slot.
 | Enforcement | Behavioral |
 | Contributes to | [GOAL-SHARED-MACHINE](product.mara.md#01M9T4WHM56TGHD87PXD1X6WN5) |
 
-In a systemd scope, a command runs in its project's slice with the configured
-CPU weight and soft memory ceiling. The parent slice has the ceilings for all
-heavy work. A changed or removed value takes effect on the next command. Berth
-never changes a slice it nests under.
+Before a command starts in its systemd scope, Berth sets the configured CPU
+weight and soft memory ceiling on the project's slice, and the ceilings for all
+heavy work on the parent slice. A changed or removed value takes effect on the
+next command. If systemd refuses a value, Berth reports it once and runs the
+command in its scope anyway. Berth never changes a slice it nests under.
 
 ---
 
@@ -155,5 +156,7 @@ never changes a slice it nests under.
 | Contributes to | [GOAL-AGENT-CONTROL](product.mara.md#01M9T4WTFT353FVQVT65V76B60) |
 
 SIGINT, SIGTERM, SIGHUP, and SIGQUIT sent to `berth` reach the running command.
-While `berth` waits for a slot, the signal ends it and removes its place in the
-queue, and the command never starts.
+While `berth` waits for a slot, the signal ends the wait, removes its place in the
+queue, and the command does not start. If the signal arrives just as the slot is
+granted, the command may start and then receives it. A signal that `berth`
+inherits as ignored stays ignored, for `berth` and for the command.

@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -494,9 +494,12 @@ fn killed_holder_frees_its_slot() {
     assert!(env.wait_exit("w").success());
     // The command of the killed berth still runs, but holds no slot.
     assert!(!env.logged("end h"));
-    let out = env.output(&["true"]);
-    assert!(out.status.success());
-    assert_eq!(text(&out.stderr), "");
+    for args in [&["true"][..], &["-x", "true"]] {
+        let out = env.output(args);
+        assert!(out.status.success());
+        assert_eq!(text(&out.stderr), "");
+    }
+    assert!(!env.logged("end h"));
     env.release("h");
 }
 
@@ -765,7 +768,13 @@ fn signal_while_waiting_ends_berth_and_leaves_no_queue_entry() {
     let mut env = Env::new("slots = 1\nwait_shared_secs = 120\n");
     env.spawn_holder("h", &[]);
     env.wait_started("h");
-    for (name, signal) in [("int", libc::SIGINT), ("term", libc::SIGTERM)] {
+    let signals = [
+        ("int", libc::SIGINT),
+        ("term", libc::SIGTERM),
+        ("hup", libc::SIGHUP),
+        ("quit", libc::SIGQUIT),
+    ];
+    for (name, signal) in signals {
         let pid = env.spawn_logger(name, &[]);
         env.wait_stderr(name, "position 1 in the queue");
         assert_eq!(env.ticket_files().len(), 2);
@@ -776,8 +785,32 @@ fn signal_while_waiting_ends_berth_and_leaves_no_queue_entry() {
         assert_eq!(env.ticket_files().len(), 1);
     }
     env.release("h");
-    assert!(!env.logged("start int"));
-    assert!(!env.logged("start term"));
+    assert!(env.wait_exit("h").success());
+    for (name, _) in signals {
+        assert!(!env.logged(&format!("start {name}")));
+    }
+}
+
+// @mara verifies REQ-SIGNALS
+#[test]
+fn an_ignored_signal_stays_ignored_while_waiting_and_for_the_command() {
+    let mut env = Env::new("slots = 1\nwait_shared_secs = 120\n");
+    env.spawn_holder("h", &[]);
+    env.wait_started("h");
+    let mut command = env.berth(&["sh", "-c", "kill -HUP $$; echo survived"]);
+    // As `nohup` does. SAFETY: signal(2) is async-signal-safe.
+    unsafe {
+        command.pre_exec(|| {
+            libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    let pid = env.spawn_command("w", &mut command);
+    env.wait_stderr("w", "position 1 in the queue");
+    kill(pid, libc::SIGHUP);
+    env.release("h");
+    assert!(env.wait_exit("w").success(), "{}", env.stderr("w"));
+    assert_eq!(env.read("w.out"), "survived\n");
 }
 
 fn status_json(env: &Env) -> serde_json::Value {
