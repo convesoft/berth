@@ -57,7 +57,8 @@ when the interface changes. Read [RELEASE.md](RELEASE.md) for packaging and publ
 
 - Use [.agents/skills/verify-berth/SKILL.md](.agents/skills/verify-berth/SKILL.md) for CLI and hook checks.
 - Run `mara schema validate`, `mara project validate`, and `zban check`. Use
-  `mara query view enforcement-map` to review coverage.
+  `mara query view enforcement-map` to review coverage. On a new machine, first cache the
+  pinned Rust grammar with `mara code add rust`.
 - Keep unit tests beside the code and process-level tests in `tests/`. Run `cargo fmt --check`,
   `cargo clippy --all-targets -- -D warnings` and `cargo test`. For packaging changes also run
   `cargo build --release --locked`, `node npm/pack.mjs` and `node npm/smoke.mjs` on Linux.

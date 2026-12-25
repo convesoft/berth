@@ -11,6 +11,8 @@ format_version = 1
 [code.languages.rust]
 include = ["src/**/*.rs", "tests/**/*.rs"]
 comment_prefixes = ["//", "///"]
+grammar = { version = "0.24.2", checksum = "blake3:f03b54d5fcef88042d4645c2820c4a4bedbd4edaed2e01ad85e67b325c2d7149" }
+tests = { commit = "3238eb12e14ee90dadc5549333728cc2b1ec1558", checksum = "blake3:a46bee31d5c205104d46b25e3629d2611afa554e496b21d7f033453e049ed51e" }
 
 [rules]
 programs = [".mara/rules/*.dl"]
