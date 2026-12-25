@@ -24,7 +24,7 @@ limits its promise to readable tickets today.
 ## Summary of Changes
 
 A measurement that could start beside a ticket it cannot open, probe, read or decode exits 75 and
-names the file. A ticket gets mode 0644 whatever the umask. Shared commands still ignore an
+names the file. A ticket gets mode 0600 whatever the umask. Shared commands still ignore an
 unreadable ticket.
 
 Proof: `cargo nextest run --locked --no-fail-fast`, 201 passed. `check` and `check:assumptions`

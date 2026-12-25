@@ -106,13 +106,13 @@ impl Ticket {
             .write(true)
             .create(true)
             .truncate(true)
-            .mode(0o644)
+            .mode(0o600)
             .open(&temporary)?;
         let name = format!("{seq}-{pid}");
         let path = dir.join(&name);
         // The umask may have taken away the right to read it, which every other `berth` needs.
         let created = file
-            .set_permissions(fs::Permissions::from_mode(0o644))
+            .set_permissions(fs::Permissions::from_mode(0o600))
             .and_then(|()| flock(&file, libc::LOCK_EX | libc::LOCK_NB))
             .and_then(|()| (&file).write_all(&encode(state, exclusive, command)))
             .and_then(|()| fs::rename(&temporary, &path));
@@ -713,7 +713,12 @@ fn scan(dir: &Path, sweep: bool) -> io::Result<Scan> {
             continue;
         };
         last = last.max(seq);
-        let entry = File::open(item.path()).and_then(|file| {
+        let opened = match File::open(item.path()) {
+            // Its command ended after the directory was read.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            opened => opened,
+        };
+        let entry = opened.and_then(|file| {
             if is_held(&file)? {
                 return read_entry(&file, seq, pid).map(Some);
             }
@@ -724,8 +729,6 @@ fn scan(dir: &Path, sweep: bool) -> io::Result<Scan> {
         });
         match entry {
             Ok(entry) => entries.extend(entry),
-            // Its command ended after the directory was read.
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => {
                 unreadable = Some(format!("cannot read {}: {e}", item.path().display()));
             }

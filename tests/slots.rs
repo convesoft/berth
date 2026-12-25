@@ -618,9 +618,15 @@ fn a_measurement_without_descriptors_for_the_tickets_does_not_run() {
         rlim_max: 5,
     };
     unsafe {
-        command.pre_exec(move || match libc::setrlimit(libc::RLIMIT_NOFILE, &limit) {
-            0 => Ok(()),
-            _ => Err(std::io::Error::last_os_error()),
+        command.pre_exec(move || {
+            // Those two descriptors must be free, whatever the test inherited.
+            for fd in [3, 4] {
+                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+            match libc::setrlimit(libc::RLIMIT_NOFILE, &limit) {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            }
         });
     }
     let out = command.stdin(Stdio::null()).output().unwrap();
@@ -652,6 +658,10 @@ mod needs_non_root {
         }
         env.spawn_command("h", &mut command);
         env.wait_started("h");
+        // Readable for berth, but not for other users, since it holds the command line.
+        let ticket = env.slots_dir().join(&env.ticket_files()[0]);
+        let mode = fs::metadata(ticket).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
 
         let out = env.output(&["-x", "touch", "ran"]);
         let stderr = text(&out.stderr);
