@@ -235,6 +235,8 @@ impl Plan {
 fn apply(command: &str, edits: &[(usize, String)]) -> String {
     let mut edits: Vec<&(usize, String)> = edits.iter().collect();
     edits.sort_by_key(|(at, _)| *at);
+    // A command that two shells would read is found twice.
+    edits.dedup_by_key(|(at, _)| *at);
     let mut out = String::with_capacity(command.len() + 16 * edits.len());
     let mut last = 0;
     for (at, text) in edits {

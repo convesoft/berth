@@ -12,7 +12,7 @@ Build with `cargo build --locked`.
 
 | Name | Tools and environment | Duration | Tests run | Report format and path if any |
 | --- | --- | --- | --- | --- |
-| `test` | cargo-nextest, a systemd user manager, sccache, Codex and T3 Code's agent slice. Filter out what you lack, as below. | 9 s, or 5 s without the sccache tests | 194 | JUnit in `target/nextest/default/junit.xml` |
+| `test` | cargo-nextest, a systemd user manager, sccache, Codex and T3 Code's agent slice. Filter out what you lack, as below. | 9 s, or 5 s without the sccache tests | 198 | JUnit in `target/nextest/default/junit.xml` |
 | `check` | rustfmt and Clippy: formatting and lints. | Under 1 s | None | None |
 | `check:assumptions` | `mara` with the cached Rust grammar, and `zban`. | Under 1 s | None | None |
 | `verify:npm` | Node 24 or later and npm on Linux x64 or arm64: release build, packages and an offline install. | 14 s | A smoke test | None |
