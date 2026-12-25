@@ -696,9 +696,15 @@ fn example_configuration() {
     assert_eq!(decide("scratch", "cargo test --release"), "");
 }
 
-/// Each level of nesting is looked at once more, not twice as often.
+/// Each `((` is told from arithmetic once. If every level were read twice, this would not end.
 #[test]
 fn nested_parentheses_do_not_multiply_the_work() {
-    let deep = format!("{}cargo test{}", "$((echo; ".repeat(20), ") )".repeat(20));
+    let inner = "echo; ".repeat(1000);
+    let deep = format!(
+        "{}{inner}cargo test{}",
+        "$((echo; ".repeat(20),
+        ") )".repeat(20)
+    );
+    assert!(super::shell::parse(&deep).is_ok(), "nested too deep");
     assert!(matches!(decide(APP, &deep), Decision::Refuse { .. }));
 }
