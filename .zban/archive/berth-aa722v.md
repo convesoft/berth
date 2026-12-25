@@ -53,8 +53,10 @@ while the command runs or from just before its start, all four signals or only S
 do not end the wait, an ignored signal is handled, and `BERTH_BYPASS=1` joins the queue.
 `mara project validate` and `zban check` passed.
 
-The late-signal test also passed with the test paused for 2.4 s before it took the queue mutex, and
-for 4 s before and after it sent the signal.
+The late-signal test also passed with pauses of 4.4 s before it takes the queue mutex, before it
+looks for the waiting `berth`, before and after it sends the signal, and, on every other attempt,
+just before it stops `berth`. A pause there on every attempt fails the test, because Berth gives up
+on the mutex after 3 s.
 
 Ruled out: linking `default_configuration_nests_under_t3_code`, because it only runs inside
 T3 Code.
