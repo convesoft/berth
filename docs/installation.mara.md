@@ -36,7 +36,8 @@ the installation and agent profiles unchanged.
 
 Setup preserves unrelated settings and hooks. Repeating a completed setup
 with the same binary and inputs changes nothing. Uninstall removes Berth's
-registrations and keeps unrelated hooks and settings.
+registrations and keeps unrelated hooks and settings. Setup can replace an
+installed Berth while it runs a command, without disturbing that command.
 
 ---
 

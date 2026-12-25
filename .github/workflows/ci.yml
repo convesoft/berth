@@ -23,6 +23,27 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # Contracts and issues do not depend on the architecture, so one job checks them. They are
+      # steps of a required check because GitHub lets a skipped required job pass.
+      - if: matrix.os == 'ubuntu-22.04'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26 # Mara needs 26.1 or later. The packages are tested with 24 below.
+          package-manager-cache: false
+      - name: Check Mara contracts and zban issues
+        if: matrix.os == 'ubuntu-22.04'
+        env:
+          MARA_VERSION: 0.4.1-rc.3
+          ZBAN_VERSION: 1.0.0
+        run: |
+          tools="$RUNNER_TEMP/assumptions"
+          npm install --prefix "$tools" --ignore-scripts --no-audit --no-fund \
+            "@convesoft/mara@$MARA_VERSION" "@convesoft/zban@$ZBAN_VERSION"
+          export PATH="$tools/node_modules/.bin:$PATH"
+          # Downloads the grammar and test query that .mara/config.toml pins by BLAKE3 checksum.
+          mara code add rust
+          git diff --exit-code
+          scripts/check-assumptions.sh
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
