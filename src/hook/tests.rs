@@ -139,6 +139,8 @@ const TABLE: &[(&str, &str, Expect)] = &[
     (APP, "cat <<EOF\n$(cargo test 'open)\nEOF", Refuse("for example `berth cargo test …`")),
     (APP, "echo $(cat <<EOF)\ncargo test", Refuse("for example `berth cargo test …`")),
     (APP, "cat <<EOF $(echo\necho)\nx\nEOF\ncargo test", Rewrite("cat <<EOF $(echo\necho)\nx\nEOF\nberth cargo test")),
+    // The outer shell and the one that reads the body both see this command: one prefix.
+    (APP, "bash <<EOF\necho $(cargo test)\nEOF", Refuse("bash <<EOF\necho $(berth cargo test)\nEOF")),
     (APP, "cat <<'EOF'\n$(cargo test)\nEOF", Pass),
     (APP, "cat <<EOF\n\\$(cargo test) it's \"\nEOF", Pass),
     (APP, "time -- cargo test", Rewrite("time -- berth cargo test")),
@@ -707,4 +709,28 @@ fn nested_parentheses_do_not_multiply_the_work() {
     );
     assert!(super::shell::parse(&deep).is_ok(), "nested too deep");
     assert!(matches!(decide(APP, &deep), Decision::Refuse { .. }));
+}
+
+/// Too deep is a parse error, never a stack overflow, which would abort the hook.
+#[test]
+fn deep_nesting_does_not_exhaust_the_stack() {
+    for (open, close) in [
+        ("$[", "]"),
+        ("${a:-", "}"),
+        ("\"${a:-", "}\""),
+        ("$((", "))"),
+        ("$(echo ", ")"),
+        ("(", ")"),
+        ("<(echo ", ")"),
+    ] {
+        let deep = format!("{}1{}", open.repeat(5_000), close.repeat(5_000));
+        for line in [
+            format!("echo {deep}; cargo test"),
+            format!("cat <<EOF\n{deep}\nEOF\ncargo test"),
+            format!("x=({deep}); cargo test"),
+        ] {
+            let decision = decide(APP, &line);
+            assert!(!matches!(decision, Decision::Pass), "{open:?} passed");
+        }
+    }
 }

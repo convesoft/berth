@@ -52,5 +52,10 @@ nested subshells. A one-off sweep of 15000 more lines with two other seeds found
 the hook. It found one in the test: a trace record with a newline took several writes. Records are
 now flattened to one line.
 
+Review found two more faults, both fixed with a test that failed before: deeply nested `$[` and
+`${` overflowed the stack, which aborts the hook, because they did not count towards the depth
+limit. And the example in a refusal had `berth` twice for a substitution in a here-document that
+a shell reads.
+
 Ruled out: counting parentheses without quotes and substitutions, since `((echo ')'); cargo test)`
 needs both. Not run: bash other than 5.3, and dash as `/bin/sh` for the stand-ins.

@@ -974,11 +974,15 @@ impl Parser<'_> {
             }
             Some(b'[') => {
                 self.pos += 2;
+                self.enter()?;
                 self.balanced(b'[', b']', false, place, dir)?;
+                self.leave();
             }
             Some(b'{') => {
                 self.pos += 2;
+                self.enter()?;
                 self.braces(place, dir)?;
+                self.leave();
             }
             Some(b'\'') => {
                 self.pos += 2;
