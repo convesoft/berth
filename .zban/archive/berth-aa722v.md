@@ -30,22 +30,27 @@ REQ-SIGNALS to `docs/execution.mara.md` and linked them to the code and the test
 REQ-SIGNALS also covers a signal that ends the wait for a slot, as README promises. Its test is
 `signal_while_waiting_ends_berth_and_leaves_no_queue_entry`.
 
-Review found that the first wording promised more than Berth does. The requirements and README now
-state that a measurement does not wait for the command of a killed `berth`, that a refused limit
-is reported and the command still runs, that a signal arriving as the slot is granted reaches the
-command instead, and that an ignored signal stays ignored. REQ-QUEUE-ORDER now names the commands
-of live `berth` processes. Berth's behavior is unchanged.
+Two reviews found that the first wordings promised more than Berth does. The requirements and
+README now state these limits, and Berth's behavior is unchanged:
 
-Added tests for limits that hold while the first command runs, a refused limit and an ignored
-SIGHUP. Extended two tests to a measurement after a killed holder, and to SIGHUP and SIGQUIT while
-waiting. The case of a signal arriving as the slot is granted has no test, because its timing
-cannot be controlled from outside.
+- A measurement waits only for commands in the queue. It does not see a command whose `berth` was
+  killed, that ran because the queue failed, or that used `BERTH_BYPASS=1`. REQ-QUEUE-ORDER says so.
+- A refused limit is reported, and the command still runs.
+- A signal that arrives while `berth` takes the queue mutex, for a slot or at the wait limit, comes
+  too late to end the wait. The command may start, and then receives it.
+- An ignored signal stays ignored.
 
-Proof: After merging `main`, `cargo nextest run` passed all 190 tests, with every prerequisite present. In separate copies, linked tests
-failed when the command inherited the ticket lock, dead tickets counted as held, limits were
-missing or came after the command, a refused limit stopped the command, Berth changed the slice it
-nests under, signals were not passed on, all four signals, or only SIGHUP and SIGQUIT, did not end the wait, and an
-ignored signal was handled. `mara project validate` and `zban check` passed.
+Added tests for limits that hold while the first command runs, a refused limit, an ignored SIGHUP,
+a signal that comes too late to end the wait, and a measurement beside commands outside the queue.
+Extended two tests to a measurement after a killed holder, and to SIGHUP and SIGQUIT while waiting.
+
+Proof: on the merged code, `cargo nextest run` passed all 192 tests with every prerequisite
+present. In separate copies, a linked test failed for each of these breakages: the command inherits
+the ticket lock, dead tickets count as held, limits are missing or come after the command, a
+refused limit stops the command, Berth changes the slice it nests under, signals are not passed on
+while the command runs or from just before its start, all four signals or only SIGHUP and SIGQUIT
+do not end the wait, an ignored signal is handled, and `BERTH_BYPASS=1` joins the queue.
+`mara project validate` and `zban check` passed.
 
 Ruled out: linking `default_configuration_nests_under_t3_code`, because it only runs inside
 T3 Code.

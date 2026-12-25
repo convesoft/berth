@@ -79,8 +79,9 @@ Agent hooks always use their own [JSON protocol](#hook).
 At most `slots` heavy commands run at once machine-wide; the rest wait in arrival order. A waiting
 command prints its queue position on stderr when it starts waiting and whenever the position
 changes (`berth: waiting for a slot, position 2 in the queue`). A signal that ends `berth` while
-it waits leaves the queue at once. If the signal arrives just as the slot is granted, the command
-may start and then receives it.
+it waits leaves the queue at once. If the signal arrives as the wait ends for another reason (a
+slot is free, the wait limit is over or the queue fails), the command may still start, and then
+receives the signal.
 
 A nested call takes no second slot: in `berth pnpm test`, where pnpm runs nx and nx runs
 `berth cargo build`, the inner `berth` inherits the slot of the outer one and runs at once. The
@@ -103,6 +104,10 @@ A measurement (`--exclusive`) goes to the front of the queue, blocks new heavy c
 starting, waits until the running ones have finished, and then runs alone. Several measurements
 run one after another in arrival order. A nested `berth --exclusive` runs at once inside the slot
 of the outer command; inside a shared slot it says on stderr that it does not run exclusively.
+
+A measurement waits only for commands in the queue. It cannot see one that runs outside it: with
+`BERTH_BYPASS=1`, after a failure of the configuration or the queue, or after its `berth` was
+killed.
 
 ### Wait limits
 

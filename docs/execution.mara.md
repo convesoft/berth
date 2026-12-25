@@ -19,8 +19,11 @@ See [wait limits](../README.md#wait-limits) before setting a command timeout.
 | Contributes to | [GOAL-SHARED-MACHINE](product.mara.md#01M9T4WHM56TGHD87PXD1X6WN5) |
 
 Berth grants at most `slots` shared slots at once. A waiting exclusive command
-blocks new shared grants and starts only after the commands of all live `berth`
-processes finish. Within each mode, Berth grants slots in arrival order.
+blocks new shared grants and starts only after every running command in the queue
+finishes, including one past its wait limit. A command is in the queue while its
+`berth` is alive and holds a ticket. A command that ran because configuration or
+queue access failed, or with `BERTH_BYPASS=1`, has none. Within each mode, Berth
+grants slots in arrival order.
 
 ---
 
@@ -157,6 +160,7 @@ command in its scope anyway. Berth never changes a slice it nests under.
 
 SIGINT, SIGTERM, SIGHUP, and SIGQUIT sent to `berth` reach the running command.
 While `berth` waits for a slot, the signal ends the wait, removes its place in the
-queue, and the command does not start. If the signal arrives just as the slot is
-granted, the command may start and then receives it. A signal that `berth`
-inherits as ignored stays ignored, for `berth` and for the command.
+queue, and the command does not start. If the signal arrives as the wait ends for
+another reason, the command may still start, with or without a slot, and then
+receives the signal. A signal that `berth` inherits as ignored stays ignored, for
+`berth` and for the command.

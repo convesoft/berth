@@ -8,6 +8,7 @@ use common::require_user_bus;
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
@@ -177,6 +178,25 @@ impl Env {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// Holds the queue mutex until the file is dropped, so that no `berth` can start waiting,
+    /// take a slot or give up meanwhile.
+    fn hold_queue(&self) -> fs::File {
+        fs::create_dir_all(self.slots_dir()).unwrap();
+        let file = fs::File::create(self.slots_dir().join("lock")).unwrap();
+        assert_eq!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) }, 0);
+        file
+    }
+
+    /// Waits until this `berth` tries to take the queue mutex.
+    fn wait_for_mutex_attempt(&self, pid: u32) {
+        let lock = self.slots_dir().join("lock").canonicalize().unwrap();
+        self.wait_until("berth opens the queue mutex", || {
+            fs::read_dir(format!("/proc/{pid}/fd"))
+                .unwrap()
+                .any(|fd| fs::read_link(fd.unwrap().path()).is_ok_and(|to| to == lock))
+        });
     }
 
     /// Tickets in the queue directory, live or not.
@@ -398,6 +418,35 @@ fn shared_command_runs_anyway_after_the_wait_limit_even_behind_a_measurement() {
     }
 }
 
+// @mara verifies REQ-QUEUE-ORDER
+#[test]
+fn a_measurement_does_not_wait_for_commands_outside_the_queue() {
+    let mut env = Env::new("slots = 1\nwait_exclusive_secs = 120\n");
+    let mutex = env.hold_queue();
+    env.spawn_holder("failed", &[]);
+    env.wait_started("failed");
+    drop(mutex);
+    let stderr = env.stderr("failed");
+    assert!(stderr.contains("running without a slot"), "{stderr}");
+
+    let script = format!(
+        "echo start bypass >> log; {}; echo end bypass >> log",
+        gate_loop("gate.bypass")
+    );
+    let mut command = env.berth(&["sh", "-c", &script]);
+    command.env("BERTH_BYPASS", "1");
+    env.spawn_command("bypass", &mut command);
+    env.wait_started("bypass");
+
+    let out = env.output(&["-x", "true"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    for name in ["failed", "bypass"] {
+        assert!(!env.logged(&format!("end {name}")));
+        env.release(name);
+        assert!(env.wait_exit(name).success());
+    }
+}
+
 // @mara verifies REQ-QUEUE-FAILURE
 #[test]
 fn exclusive_command_gives_up_after_its_wait_limit_without_running() {
@@ -557,6 +606,47 @@ fn signal_while_waiting_ends_berth_and_leaves_no_queue_entry() {
     assert!(env.wait_exit("h").success());
     for (name, _) in signals {
         assert!(!env.logged(&format!("start {name}")));
+    }
+}
+
+// @mara verifies REQ-SIGNALS
+/// `berth` looks for signals between two looks at the queue. One that arrives while it takes the
+/// queue mutex, for a slot or at the wait limit, comes too late to end the wait.
+#[test]
+fn a_signal_that_comes_too_late_to_end_the_wait_reaches_the_command() {
+    for granted in [true, false] {
+        let limit = if granted { 120 } else { 2 };
+        let mut env = Env::new(&format!("slots = 2\nwait_shared_secs = {limit}\n"));
+        for holder in ["h1", "h2"] {
+            env.spawn_holder(holder, &[]);
+            env.wait_started(holder);
+        }
+        // The missing program shows that berth went on to start the command, the sleep that the
+        // command received the signal.
+        let missing = env.spawn("missing", &["/nonexistent/command"]);
+        env.wait_stderr("missing", "in the queue");
+        let sleep = env.spawn("sleep", &["sleep", "120"]);
+        env.wait_stderr("sleep", "in the queue");
+
+        let mutex = env.hold_queue();
+        if granted {
+            for holder in ["h1", "h2"] {
+                env.release(holder);
+                assert!(env.wait_exit(holder).success());
+            }
+        }
+        for pid in [missing, sleep] {
+            env.wait_for_mutex_attempt(pid);
+            kill(pid, libc::SIGTERM);
+        }
+        drop(mutex);
+
+        for (name, code) in [("missing", 127), ("sleep", 128 + libc::SIGTERM)] {
+            let status = env.wait_exit(name);
+            let stderr = env.stderr(name);
+            assert_eq!(status.code(), Some(code), "{name}: {stderr}");
+            assert_eq!(stderr.contains("running without one"), !granted, "{stderr}");
+        }
     }
 }
 
