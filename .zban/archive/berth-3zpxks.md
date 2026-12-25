@@ -79,7 +79,7 @@ A fourth review found that quotes in the key of `${n['`']:-0}` were read as part
 value. The parser now reads the name and its `[...]` first.
 
 Last, two runs of 35 to 40 s each on the final parser, four processes in all, compared the old and
-new hook on 86000 generated lines of quotes, braces, keys and substitutions, 63000 of them valid,
+new hook on 88000 generated lines of quotes, braces, keys and substitutions, 65000 of them valid,
 with bash and a stand-in `cargo` as the judge. None crashed, nor did 1080 lines with up to 4000
 nested openers. What is left differs from the old hook only where bash fails:
 
