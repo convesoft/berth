@@ -1,0 +1,757 @@
+.once
+// Verification lost between two revisions. `verification-snapshot` exports one revision.
+// `verification-changes` and `test-changes` compare an exported baseline with the project as it is
+// now: the first its contracts and their links, the second its tests, linked or not.
+
+.include "mara.dl"
+
+// Inputs a request supplies: the caller's name of the revision that the project holds.
+.decl snapshot_revision(revision: symbol)
+// The rows of the baseline's `verification-snapshot`, and the revision they must be of.
+.decl baseline(item: Mid, record: symbol, name: symbol, value: symbol, id: Id, status: Status, required: symbol, revision: symbol, path: Path, line: number, suite: symbol, declaration: symbol)
+.decl baseline_revision(revision: symbol)
+
+// Query: verification-snapshot (format 3). Each row is one record:
+// - `snapshot`: a property of the whole export, without an item: name and value.
+// - `item`: a goal, requirement, decision or verification-gap risk: its type as the name, its
+//   content revision as the value.
+// - `link`: a code link of a requirement or decision: its relation as the name.
+// - `test`: a test in source, linked or not, without an item: `own` or `derived` as the name, and
+//   as the value which of the tests of its line, suite and declaration it is, from 1.
+// - `unread`: a document that could not be read, or a place that could hide one, without an item:
+//   the reason as the name.
+// - `snapshot-version`, `snapshot-setting`, `snapshot-file`: what the scan hash covers, without an
+//   item: the name of the version or setting, or what the file is, and its value or hash. They sort
+//   after `snapshot`, so that the first page tells how many records an export has.
+// - `relation`: a relation between two exported items: its name, and the target's MID as the value.
+.decl contract_type(type: symbol)
+contract_type("requirement").
+contract_type("decision").
+
+.decl required_level(mid: Mid, level: symbol)
+required_level(M, L) :- item(M, T, _, _, _, _), contract_type(T), field(M, "enforcement", L).
+required_level(M, "any") :- item(M, "requirement", _, _, _, _), !field(M, "enforcement", _).
+required_level(M, "none") :- item(M, "decision", _, _, _, _), !field(M, "enforcement", _).
+required_level(M, "") :- item(M, "goal", _, _, _, _).
+required_level(M, "") :- item(M, "risk", _, _, _, _), field(M, "kind", "verification-gap").
+
+.decl snapshot_record(item: Mid, record: symbol, name: symbol, value: symbol, id: Id, status: Status, required: symbol, revision: symbol, path: Path, line: number, suite: symbol, declaration: symbol)
+snapshot_record(M, "item", T, C, I, S, L, H, P, N, "", "") :-
+    required_level(M, L),
+    item(M, T, I, S, P, N),
+    content_revision(M, C),
+    revision(M, H).
+snapshot_record(M, "link", R, "", I, "", "", "", P, N, S, D) :-
+    code_link(R, M, P, N, _, D),
+    item(M, T, I, _, _, _),
+    contract_type(T),
+    test_declaration(P, N, _, S, D, _).
+snapshot_record(M, "link", R, "", I, "", "", "", P, N, "", D) :-
+    code_link(R, M, P, N, _, D),
+    item(M, T, I, _, _, _),
+    contract_type(T),
+    !test_declaration(P, N, _, _, D, _).
+snapshot_record(M, "relation", R, X, I, "", "", "", P, N, "", "") :-
+    edge(R, M, X, P, N),
+    required_level(M, _),
+    required_level(X, _),
+    item(M, _, I, _, _, _).
+snapshot_record("", "test", C, to_string(O), "", "", "", "", P, N, S, D) :-
+    test_occurrence(P, N, _, S, D, C, O).
+snapshot_record("", "unread", W, "", "", "", "", "", P, N, "", "") :- unread_document_reason(P, N, W).
+snapshot_record("", cat("snapshot-", K), N, V, "", "", "", "", P, 0, "", "") :-
+    scan_input(K, N, P, V).
+
+.decl snapshot_property(name: symbol, value: symbol)
+snapshot_property("format", "3").
+snapshot_property("revision", R) :- snapshot_revision(R).
+snapshot_property("scan", S) :- scan_hash(S).
+snapshot_property("code", "complete") :- source_complete("code").
+snapshot_property("code", "incomplete") :- !source_complete("code").
+snapshot_property("documents", "complete") :- !unread_document(_, _).
+snapshot_property("documents", "incomplete") :- unread_document(_, _).
+snapshot_property("records", to_string(N)) :-
+    N = count : { snapshot_record(_, _, _, _, _, _, _, _, _, _, _, _) }.
+
+.decl verification_snapshot(item: Mid, record: symbol, name: symbol, value: symbol, id: Id, status: Status, required: symbol, revision: symbol, path: Path, line: number, suite: symbol, declaration: symbol)
+verification_snapshot(M, K, N, V, I, S, L, H, P, X, U, D) :-
+    snapshot_record(M, K, N, V, I, S, L, H, P, X, U, D).
+verification_snapshot("", "snapshot", N, V, "", "", "", "", "", 0, "", "") :-
+    snapshot_property(N, V).
+
+// One side of the comparison, read from the rows of its snapshot.
+.comp Side {
+    .decl row(item: Mid, record: symbol, name: symbol, value: symbol, id: Id, status: Status, required: symbol, revision: symbol, path: Path, line: number, suite: symbol, declaration: symbol)
+
+    .decl property(name: symbol, value: symbol)
+    property(N, V) :- row(_, "snapshot", N, V, _, _, _, _, _, _, _, _).
+
+    .decl known(mid: Mid, type: symbol, id: Id, status: Status, required: symbol, content: symbol, revision: symbol, path: Path, line: number)
+    known(M, T, I, S, L, C, H, P, N) :- row(M, "item", T, C, I, S, L, H, P, N, _, _).
+
+    .decl has(mid: Mid)
+    has(M) :- known(M, _, _, _, _, _, _, _, _).
+
+    // Two items with one MID are no one item.
+    .decl repeated(mid: Mid)
+    repeated(M) :-
+        known(M, _, _, _, _, _, _, P, N),
+        known(M, _, _, _, _, _, _, Q, K),
+        (P < Q; P = Q, N < K).
+
+    // The items of a type that are not retired.
+    .decl live(mid: Mid, type: symbol)
+    live(M, T) :- known(M, T, _, S, _, _, _, _, _), S != "retired".
+
+    .decl decided(mid: Mid, type: symbol)
+    decided(M, T) :- known(M, T, _, "accepted", _, _, _, _, _).
+
+    .decl link(mid: Mid, relation: symbol, path: Path, suite: symbol, declaration: symbol, line: number)
+    link(M, R, P, S, D, N) :- row(M, "link", R, _, _, _, _, _, P, N, S, D).
+
+    // Every declaration that the snapshot knows, linked or not.
+    .decl holds(path: Path, suite: symbol, declaration: symbol)
+    holds(P, S, D) :- link(_, _, P, S, D, _), D != "".
+    holds(P, S, D) :- row(_, "test", _, _, _, _, _, _, P, _, S, D).
+
+    // The tests of one name in one suite of a file: their number and the first one's line.
+    .decl test(path: Path, suite: symbol, declaration: symbol, line: number, kind: symbol, occurrence: symbol)
+    test(P, S, D, N, C, O) :- row(_, "test", C, O, _, _, _, _, P, N, S, D).
+
+    .decl named(path: Path, suite: symbol, declaration: symbol)
+    named(P, S, D) :- test(P, S, D, _, _, _).
+
+    .decl tests(path: Path, suite: symbol, declaration: symbol, total: number, line: number)
+    tests(P, S, D, C, F) :-
+        named(P, S, D),
+        C = count : { test(P, S, D, _, _, _) },
+        F = min N : { test(P, S, D, N, _, _) }.
+
+    .decl unread(reason: symbol, path: Path, line: number)
+    unread(W, P, N) :- row(_, "unread", W, _, _, _, _, _, P, N, _, _).
+
+    // What the scan hash covers, and the text that shows it.
+    .decl scan_input(kind: symbol, name: symbol, path: Path, value: symbol, text: symbol)
+    scan_input(K, N, P, V, cat(N, cat(" = ", V))) :-
+        row(_, K, N, V, _, _, _, _, P, _, _, _),
+        (K = "snapshot-version"; K = "snapshot-setting").
+    scan_input("snapshot-file", N, P, V, N) :-
+        row(_, "snapshot-file", N, V, _, _, _, _, P, _, _, _).
+
+    .decl relation(name: symbol, source: Mid, target: Mid, path: Path, line: number)
+    relation(R, M, X, P, N) :-
+        row(M, "relation", R, V, _, _, _, _, P, N, _, _),
+        known(X, _, _, _, _, _, _, _, _),
+        V = X.
+
+    // A waiver as `accepted_risk_exception` defines it, with its risk and accepting decision.
+    .decl waiver(mid: Mid, risk: Mid, decision: Mid)
+    waiver(M, K, D) :-
+        relation("threatens", K, M, _, _),
+        live(M, T),
+        contract_type(T),
+        decided(K, "risk"),
+        relation("accepts", D, K, _, _),
+        decided(D, "decision"),
+        D != M.
+
+    .decl waived(mid: Mid, risk: Mid)
+    waived(M, K) :- waiver(M, K, _).
+
+    // Up from a requirement to its parents and goals.
+    .decl up(source: Mid, target: Mid, relation: symbol, path: Path, line: number)
+    up(M, X, R, P, N) :-
+        relation(R, M, X, P, N),
+        (R = "decomposes"; R = "derives_from"),
+        known(M, "requirement", _, _, _, _, _, _, _),
+        known(X, "requirement", _, _, _, _, _, _, _).
+    up(M, X, "contributes_to", P, N) :-
+        relation("contributes_to", M, X, P, N),
+        known(M, "requirement", _, _, _, _, _, _, _),
+        live(X, "goal").
+
+    .decl justified(target: Mid, decision: Mid, path: Path, line: number)
+    justified(X, D, P, N) :- relation("justifies", D, X, P, N), decided(D, "decision").
+
+    .decl scope(subject: Mid, node: Mid)
+    scope(M, M) :- live(M, "requirement").
+    scope(M, X) :- scope(M, Y), up(Y, X, _, _, _).
+
+    .decl governs(subject: Mid, decision: Mid)
+    governs(M, D) :- scope(M, X), justified(X, D, _, _).
+
+    // The shortest dependency path to each decision that a finding names, by the steps from it.
+    .decl wanted(decision: Mid)
+    .decl size(items: number)
+    size(N) :- N = count : { has(_) }.
+
+    .decl steps(decision: Mid, node: Mid, length: number)
+    steps(D, X, 1) :- wanted(D), justified(X, D, _, _).
+    steps(D, X, N + 1) :- steps(D, Y, N), up(X, Y, _, _, _), size(K), N < K.
+
+    .decl nearest(decision: Mid, node: Mid, length: number)
+    nearest(D, X, N) :- steps(D, X, _), N = min K : { steps(D, X, K) }.
+
+    .decl hop(decision: Mid, node: Mid, next: Mid, relation: symbol)
+    hop(D, X, Y, R) :- nearest(D, X, N), N > 1, up(X, Y, R, _, _), nearest(D, Y, N - 1).
+
+    .decl later_hop(decision: Mid, node: Mid, next: Mid, relation: symbol)
+    later_hop(D, X, Y, R) :- hop(D, X, Y, R), hop(D, X, Z, Q), (Z < Y; Z = Y, Q < R).
+
+    .decl next(decision: Mid, node: Mid, next: Mid, relation: symbol)
+    next(D, X, Y, R) :- hop(D, X, Y, R), !later_hop(D, X, Y, R).
+
+    .decl via(decision: Mid, node: Mid, text: symbol)
+    via(D, X, cat(I, cat(" justified_by ", J))) :-
+        nearest(D, X, 1),
+        known(X, _, I, _, _, _, _, _, _),
+        known(D, _, J, _, _, _, _, _, _).
+    via(D, X, cat(I, cat(" ", cat(R, cat(" ", V))))) :-
+        next(D, X, Y, R),
+        via(D, Y, V),
+        known(X, _, I, _, _, _, _, _, _).
+}
+
+.init base = Side
+.init cand = Side
+base.row(M, K, N, V, I, S, L, H, P, X, U, D) :- baseline(M, K, N, V, I, S, L, H, P, X, U, D).
+cand.row(M, K, N, V, I, S, L, H, P, X, U, D) :-
+    verification_snapshot(M, K, N, V, I, S, L, H, P, X, U, D).
+
+// The readable ID of an item: the baseline's when it had the item.
+.decl id_of(mid: Mid, id: Id)
+id_of(M, I) :- base.known(M, _, I, _, _, _, _, _, _).
+id_of(M, I) :- cand.known(M, _, I, _, _, _, _, _, _), !base.has(M).
+
+// Why the evidence allows no comparison, with what each side holds. For a document,
+// `unread_evidence` has the place too.
+.decl property_name(name: symbol)
+property_name("format").
+property_name("revision").
+property_name("scan").
+property_name("code").
+property_name("documents").
+property_name("records").
+
+.decl unavailable(reason: symbol, before: symbol, after: symbol)
+unavailable("baseline-missing", "", "") :- !base.property(_, _).
+unavailable("baseline-property", N, "missing") :-
+    property_name(N),
+    base.property(_, _),
+    !base.property(N, _).
+unavailable("baseline-property", N, "repeated") :-
+    base.property(N, V),
+    base.property(N, W),
+    V < W.
+unavailable("baseline-not-complete", "", "") :- !source_complete("baseline").
+unavailable("baseline-format", V, "3") :- base.property("format", V), V != "3".
+unavailable("baseline-truncated", V, to_string(N)) :-
+    base.property("records", V),
+    N = count : { baseline(_, K, _, _, _, _, _, _, _, _, _, _), K != "snapshot" },
+    V != to_string(N).
+unavailable("baseline-revision", V, R) :-
+    base.property("revision", V),
+    baseline_revision(R),
+    V != R.
+unavailable("baseline-revision", V, "") :- base.property("revision", V), !baseline_revision(_).
+unavailable("baseline-code", V, "") :- base.property("code", V), V != "complete".
+unavailable("baseline-documents", V, "") :-
+    base.property("documents", V),
+    V != "complete",
+    !base.unread(_, _, _).
+unavailable("baseline-documents", W, "") :- base.unread(W, _, _).
+unavailable("baseline-repeated-mid", I, "") :- base.repeated(M), base.known(M, _, I, _, _, _, _, _, _).
+unavailable("scan-differs", V, W) :-
+    base.property("scan", V),
+    cand.property("scan", W),
+    V != W.
+unavailable("candidate-property", "", N) :- property_name(N), !cand.property(N, _).
+unavailable("candidate-property", "", N) :- cand.property(N, V), cand.property(N, W), V < W.
+unavailable("candidate-code", "", V) :- cand.property("code", V), V != "complete".
+unavailable("candidate-documents", "", W) :- cand.unread(W, _, _).
+unavailable("candidate-repeated-mid", "", I) :- cand.repeated(M), cand.known(M, _, I, _, _, _, _, _, _).
+
+.decl unread_evidence(reason: symbol, before: symbol, before_path: Path, before_line: number, after: symbol, after_path: Path, after_line: number)
+unread_evidence("baseline-documents", W, P, N, "", "", 0) :- base.unread(W, P, N).
+unread_evidence("candidate-documents", "", "", 0, W, P, N) :- cand.unread(W, P, N).
+
+// What differs between two scans. A baseline that may lack a row names no input, because each missing
+// one would look new.
+.decl scan_inputs_known(yes: symbol)
+scan_inputs_known("yes") :-
+    unavailable("scan-differs", _, _),
+    base.scan_input(_, _, _, _, _),
+    !unavailable("baseline-format", _, _),
+    !unavailable("baseline-property", _, _),
+    !unavailable("baseline-truncated", _, _).
+
+.decl scan_change(reason: symbol, before: symbol, before_path: Path, after: symbol, after_path: Path)
+scan_change("scan-input-added", "", "", T, P) :-
+    scan_inputs_known(_),
+    cand.scan_input(K, N, P, _, T),
+    !base.scan_input(K, N, P, _, _).
+scan_change("scan-input-removed", T, P, "", "") :-
+    scan_inputs_known(_),
+    base.scan_input(K, N, P, _, T),
+    !cand.scan_input(K, N, P, _, _).
+scan_change("scan-input-modified", T, P, U, P) :-
+    scan_inputs_known(_),
+    base.scan_input(K, N, P, V, T),
+    cand.scan_input(K, N, P, W, U),
+    V != W.
+
+.decl unavailable_evidence(reason: symbol, before: symbol, before_path: Path, before_line: number, after: symbol, after_path: Path, after_line: number)
+unavailable_evidence(R, V, P, N, W, Q, K) :- unread_evidence(R, V, P, N, W, Q, K).
+unavailable_evidence(R, V, P, 0, W, Q, 0) :- scan_change(R, V, P, W, Q).
+unavailable_evidence("scan-cause-unknown", "", "", 0, "", "", 0) :-
+    unavailable("scan-differs", _, _),
+    !scan_change(_, _, _, _, _).
+unavailable_evidence(R, V, "", 0, W, "", 0) :-
+    unavailable(R, V, W),
+    !unread_evidence(R, V, _, _, W, _, _).
+
+.decl comparable(yes: symbol)
+comparable("yes") :- !unavailable(_, _, _).
+
+// Match code links within a contract and relation. A declaration is its file, suite and name.
+// Without a name, as at the basic level, only the same line is the same link.
+.decl linked(mid: Mid, relation: symbol, path: Path, suite: symbol, declaration: symbol, line: number)
+linked(M, R, P, S, D, N) :-
+    comparable(_),
+    base.link(M, R, P, S, D, N),
+    base.live(M, _).
+
+.decl now_linked(mid: Mid, relation: symbol, path: Path, suite: symbol, declaration: symbol)
+now_linked(M, R, P, S, D) :- cand.link(M, R, P, S, D, _).
+
+.decl once_linked(mid: Mid, relation: symbol, path: Path, suite: symbol, declaration: symbol)
+once_linked(M, R, P, S, D) :- base.link(M, R, P, S, D, _).
+
+.decl other_line(mid: Mid, relation: symbol, path: Path, suite: symbol, declaration: symbol)
+other_line(M, R, P, S, D) :- linked(M, R, P, S, D, N), !cand.link(M, R, P, S, D, N).
+
+.decl was_several(mid: Mid, relation: symbol, path: Path, suite: symbol, declaration: symbol)
+was_several(M, R, P, S, D) :- linked(M, R, P, S, D, N), linked(M, R, P, S, D, K), N < K.
+
+.decl is_several(mid: Mid, relation: symbol, path: Path, suite: symbol, declaration: symbol)
+is_several(M, R, P, S, D) :- cand.link(M, R, P, S, D, N), cand.link(M, R, P, S, D, K), N < K.
+
+// The declaration keeps a link, but which of several lines it was is not known.
+.decl unclear(mid: Mid, relation: symbol, path: Path, suite: symbol, declaration: symbol)
+unclear(M, R, P, S, D) :-
+    other_line(M, R, P, S, D),
+    now_linked(M, R, P, S, D),
+    (D = ""; was_several(M, R, P, S, D); is_several(M, R, P, S, D)).
+
+.decl gone(mid: Mid, relation: symbol, path: Path, suite: symbol, declaration: symbol)
+gone(M, R, P, S, D) :- linked(M, R, P, S, D, _), !now_linked(M, R, P, S, D).
+
+// A named declaration that is still where it was, so that no other one is it under a new name
+// or path.
+.decl remains(path: Path, suite: symbol, declaration: symbol)
+remains(P, S, D) :- gone(_, _, P, S, D), cand.holds(P, S, D).
+
+// A link that the baseline lacks, on a declaration that the baseline does not know. A test that
+// was there without the link is no old test under a new name or path.
+.decl added(mid: Mid, relation: symbol, path: Path, suite: symbol, declaration: symbol)
+added(M, R, P, S, D) :-
+    gone(M, R, _, _, _),
+    now_linked(M, R, P, S, D),
+    !once_linked(M, R, P, S, D),
+    !base.holds(P, S, D).
+
+.decl gone_twice(mid: Mid, relation: symbol, suite: symbol, declaration: symbol)
+gone_twice(M, R, S, D) :- gone(M, R, P, S, D), gone(M, R, Q, S, D), P < Q.
+gone_twice(M, R, S, D) :- gone(M, R, P, S, D), was_several(M, R, P, S, D).
+
+.decl added_twice(mid: Mid, relation: symbol, suite: symbol, declaration: symbol)
+added_twice(M, R, S, D) :- added(M, R, P, S, D), added(M, R, Q, S, D), P < Q.
+added_twice(M, R, S, D) :- added(M, R, P, S, D), is_several(M, R, P, S, D).
+
+.decl moved(mid: Mid, relation: symbol, path: Path, suite: symbol, declaration: symbol, to: Path)
+moved(M, R, P, S, D, Q) :-
+    gone(M, R, P, S, D),
+    D != "",
+    !remains(P, S, D),
+    added(M, R, Q, S, D),
+    !gone_twice(M, R, S, D),
+    !added_twice(M, R, S, D).
+
+.decl unclaimed(mid: Mid, relation: symbol, path: Path, suite: symbol, declaration: symbol)
+unclaimed(M, R, P, S, D) :- added(M, R, P, S, D), !moved(M, R, _, S, D, P).
+
+// A new link of the contract in the same file, or of the same name, could be the old one.
+.decl could_be(mid: Mid, relation: symbol, path: Path, suite: symbol, declaration: symbol, new_path: Path, new_suite: symbol, new_declaration: symbol)
+could_be(M, R, P, S, D, P, U, E) :-
+    gone(M, R, P, S, D),
+    !moved(M, R, P, S, D, _),
+    !remains(P, S, D),
+    unclaimed(M, R, P, U, E).
+could_be(M, R, P, S, D, Q, U, D) :-
+    gone(M, R, P, S, D),
+    !moved(M, R, P, S, D, _),
+    !remains(P, S, D),
+    unclaimed(M, R, Q, U, D).
+could_be(M, R, P, S, D, P, S, D) :- unclear(M, R, P, S, D).
+
+// The declaration now has another marker instead.
+.decl retargeted(mid: Mid, relation: symbol, path: Path, suite: symbol, declaration: symbol, line: number, target: Mid, new_relation: symbol, new_line: number)
+retargeted(M, R, P, S, D, N, X, Q, K) :-
+    gone(M, R, P, S, D),
+    linked(M, R, P, S, D, N),
+    D != "",
+    cand.link(X, Q, P, S, D, K),
+    !once_linked(X, Q, P, S, D).
+retargeted(M, R, P, S, "", N, X, Q, N) :-
+    gone(M, R, P, S, ""),
+    !could_be(M, R, P, S, "", _, _, _),
+    linked(M, R, P, S, "", N),
+    cand.link(X, Q, P, S, "", N),
+    !base.link(X, Q, P, S, "", N).
+
+// Losing `implements` loses context and no check. A check that `enforces` where it verified is
+// no weaker.
+.decl link_outcome(relation: symbol, outcome: symbol)
+link_outcome("verifies", "loss").
+link_outcome("enforces", "loss").
+link_outcome("implements", "review").
+
+.decl retarget_outcome(mid: Mid, relation: symbol, target: Mid, new_relation: symbol, outcome: symbol)
+retarget_outcome(M, R, X, Q, O) :-
+    retargeted(M, R, _, _, _, _, X, Q, _),
+    link_outcome(R, O),
+    (M != X; R != "verifies"; Q != "enforces").
+retarget_outcome(M, "verifies", M, "enforces", "review") :-
+    retargeted(M, "verifies", _, _, _, _, M, "enforces", _).
+
+// View: verification-changes. An `unavailable` row for each reason that the evidence allows no
+// comparison, or one `complete` row and the findings.
+.decl verification_changes(item: Mid, id: Id, outcome: symbol, change: symbol, origin: Mid, origin_id: Id, decision: Id, relation: symbol, before: symbol, before_path: Path, before_line: number, after: symbol, after_path: Path, after_line: number, via: symbol)
+verification_changes("", "", "unavailable", Why, "", "", "", "", V, P, N, W, Q, K, "") :-
+    unavailable_evidence(Why, V, P, N, W, Q, K).
+verification_changes("", "", "complete", "", "", "", "", "", V, "", 0, W, "", 0, "") :-
+    comparable(_),
+    base.property("revision", V),
+    cand.property("revision", W).
+
+verification_changes(M, I, O, "link-lost", M, I, "", R, D, P, N, "", "", 0, I) :-
+    gone(M, R, P, S, D),
+    !moved(M, R, P, S, D, _),
+    !could_be(M, R, P, S, D, _, _, _),
+    !retargeted(M, R, P, S, D, _, _, _, _),
+    linked(M, R, P, S, D, N),
+    link_outcome(R, O),
+    id_of(M, I).
+verification_changes(M, I, O, "link-retargeted", M, I, "", R, D, P, N, cat(Q, cat(" ", J)), P, K, I) :-
+    retargeted(M, R, P, _, D, N, X, Q, K),
+    retarget_outcome(M, R, X, Q, O),
+    id_of(M, I),
+    cand.known(X, _, J, _, _, _, _, _, _).
+verification_changes(M, I, "ambiguous", "link-unclear", M, I, "", R, D, P, N, E, Q, K, I) :-
+    could_be(M, R, P, S, D, Q, U, E),
+    linked(M, R, P, S, D, N),
+    cand.link(M, R, Q, U, E, K),
+    id_of(M, I).
+
+// Accepted requirements and decisions with a required check.
+.decl obligation(mid: Mid, id: Id, required: symbol, path: Path, line: number)
+obligation(M, I, L, P, N) :-
+    comparable(_),
+    base.known(M, T, I, "accepted", L, _, _, P, N),
+    contract_type(T),
+    L != "none".
+
+.decl level(required: symbol, rank: number)
+level("structural", 2).
+level("behavioral", 1).
+level("any", 1).
+level("none", 0).
+
+verification_changes(M, I, "loss", "contract-removed", M, I, "", "", "accepted", P, N, "", "", 0, I) :-
+    obligation(M, I, _, P, N),
+    !cand.has(M).
+verification_changes(M, I, "loss", "contract-retired", M, I, "", "", "accepted", P, N, S, Q, K, I) :-
+    obligation(M, I, _, P, N),
+    cand.known(M, _, _, S, _, _, _, Q, K),
+    S != "accepted".
+verification_changes(M, I, "loss", "enforcement-weakened", M, I, "", "", L, P, N, E, Q, K, I) :-
+    obligation(M, I, L, P, N),
+    cand.known(M, _, _, _, E, _, _, Q, K),
+    level(L, X),
+    level(E, Y),
+    Y < X.
+
+// Waivers: a risk that waives a contract it did not waive, or whose text or acceptance changed.
+verification_changes(M, I, "loss", "waiver-added", K, KI, DI, "threatens", "", "", 0, KI, P, N, V) :-
+    comparable(_),
+    cand.waiver(M, K, D),
+    !base.waived(_, K),
+    cand.relation("threatens", K, M, P, N),
+    id_of(M, I),
+    id_of(K, KI),
+    id_of(D, DI),
+    waiver_via(M, K, D, V).
+verification_changes(M, I, "loss", "waiver-expanded", K, KI, DI, "threatens", KI, Q, X, KI, P, N, V) :-
+    comparable(_),
+    cand.waiver(M, K, D),
+    base.waived(_, K),
+    !base.waived(M, K),
+    cand.relation("threatens", K, M, P, N),
+    base.known(K, _, _, _, _, _, _, Q, X),
+    id_of(M, I),
+    id_of(K, KI),
+    id_of(D, DI),
+    waiver_via(M, K, D, V).
+verification_changes(M, I, "review", "waiver-changed", X, XI, DI, "", H, P, N, G, Q, Y, V) :-
+    comparable(_),
+    cand.waiver(M, K, D),
+    base.waiver(M, K, D),
+    (X = K; X = D),
+    base.known(X, _, XI, _, _, B, H, P, N),
+    cand.known(X, _, _, _, _, C, G, Q, Y),
+    B != C,
+    id_of(M, I),
+    id_of(D, DI),
+    waiver_via(M, K, D, V).
+verification_changes(M, I, "review", "waiver-changed", D, DI, DI, "accepts", "", "", 0, KI, P, N, V) :-
+    comparable(_),
+    cand.waiver(M, K, D),
+    base.waived(M, K),
+    !base.waiver(M, K, D),
+    cand.relation("accepts", D, K, P, N),
+    id_of(M, I),
+    id_of(K, KI),
+    id_of(D, DI),
+    waiver_via(M, K, D, V).
+
+.decl waiver_via(mid: Mid, risk: Mid, decision: Mid, text: symbol)
+waiver_via(M, K, D, cat(I, cat(" threatened_by ", cat(KI, cat(" accepted_by ", DI))))) :-
+    cand.waiver(M, K, D),
+    id_of(M, I),
+    id_of(K, KI),
+    id_of(D, DI).
+
+// Governing decisions: those that justify a requirement, an ancestor of it or a goal of either.
+.decl decision_change(decision: Mid, change: symbol)
+decision_change(D, "decision-removed") :- comparable(_), base.decided(D, "decision"), !cand.has(D).
+decision_change(D, "decision-retired") :-
+    comparable(_),
+    base.decided(D, "decision"),
+    cand.has(D),
+    !cand.decided(D, "decision").
+decision_change(D, "decision-changed") :-
+    comparable(_),
+    base.known(D, "decision", _, "accepted", _, B, _, _, _),
+    cand.known(D, "decision", _, "accepted", _, C, _, _, _),
+    B != C.
+
+.decl in_both(mid: Mid)
+in_both(M) :- base.live(M, "requirement"), cand.live(M, "requirement").
+
+.decl detached(mid: Mid, decision: Mid)
+detached(M, D) :-
+    comparable(_),
+    base.governs(M, D),
+    in_both(M),
+    cand.decided(D, "decision"),
+    !cand.governs(M, D).
+
+base.wanted(D) :- decision_change(D, _).
+base.wanted(D) :- detached(_, D).
+cand.wanted(D) :- decision_change(D, "decision-changed").
+
+.decl depends(mid: Mid, decision: Mid, change: symbol, text: symbol)
+depends(M, D, C, V) :-
+    decision_change(D, C),
+    C != "decision-changed",
+    base.governs(M, D),
+    in_both(M),
+    base.via(D, M, V).
+depends(M, D, "decision-changed", V) :-
+    decision_change(D, "decision-changed"),
+    cand.governs(M, D),
+    in_both(M),
+    cand.via(D, M, V).
+// The decision itself, unless its lost obligation is a finding of its own.
+depends(D, D, C, I) :- decision_change(D, C), id_of(D, I), (C = "decision-changed"; !obligation(D, _, _, _, _)).
+
+.decl state_now(mid: Mid, state: symbol, revision: symbol, path: Path, line: number)
+state_now(D, S, H, P, N) :- decision_change(D, _), cand.known(D, _, _, S, _, _, H, P, N).
+state_now(D, "", "", "", 0) :- decision_change(D, "decision-removed").
+
+verification_changes(M, I, "review", C, D, DI, DI, "", "accepted", P, N, S, Q, K, V) :-
+    depends(M, D, C, V),
+    C != "decision-changed",
+    base.known(D, _, DI, _, _, _, _, P, N),
+    state_now(D, S, _, Q, K),
+    id_of(M, I).
+verification_changes(M, I, "review", "decision-changed", D, DI, DI, "", H, P, N, G, Q, K, V) :-
+    depends(M, D, "decision-changed", V),
+    base.known(D, _, DI, _, _, _, H, P, N),
+    state_now(D, _, G, Q, K),
+    id_of(M, I).
+
+// Each step of the baseline's path that the candidate lacks. It comes from the item that states
+// the relation, or from its target when only that was removed or retired.
+.decl walk(mid: Mid, decision: Mid, node: Mid)
+walk(M, D, M) :- detached(M, D).
+walk(M, D, Y) :- walk(M, D, X), base.next(D, X, Y, _).
+
+.decl kept_step(source: Mid, target: Mid, relation: symbol)
+kept_step(X, Y, R) :- cand.up(X, Y, R, _, _).
+
+.decl stated(source: Mid, target: Mid, relation: symbol)
+stated(X, Y, R) :- cand.relation(R, X, Y, _, _).
+
+.decl broken(mid: Mid, decision: Mid, origin: Mid, relation: symbol, text: symbol, path: Path, line: number)
+broken(M, D, O, R, cat(XI, cat(" ", cat(R, cat(" ", YI)))), P, N) :-
+    walk(M, D, X),
+    base.next(D, X, Y, R),
+    !kept_step(X, Y, R),
+    base.up(X, Y, R, P, N),
+    id_of(X, XI),
+    id_of(Y, YI),
+    (O = X, cand.has(Y), !stated(X, Y, R); O = Y, !cand.has(Y); O = Y, stated(X, Y, R)).
+broken(M, D, O, "justifies", cat(DI, cat(" justifies ", XI)), P, N) :-
+    walk(M, D, X),
+    base.nearest(D, X, 1),
+    base.justified(X, D, P, N),
+    !cand.justified(X, D, _, _),
+    id_of(X, XI),
+    id_of(D, DI),
+    (O = D, cand.has(X); O = X, !cand.has(X)).
+
+verification_changes(M, I, "review", "decision-detached", O, OI, DI, R, T, P, N, "", "", 0, V) :-
+    broken(M, D, O, R, T, P, N),
+    base.via(D, M, V),
+    id_of(M, I),
+    id_of(O, OI),
+    id_of(D, DI).
+
+// View: test-changes. The tests of the baseline that the candidate has fewer of, whether a contract
+// links them or not. Tests are the same when their file, suite and name are.
+.decl lost(path: Path, suite: symbol, declaration: symbol, before: number, kept: number, line: number)
+lost(P, S, D, B, 0, N) :- comparable(_), base.tests(P, S, D, B, N), !cand.tests(P, S, D, _, _).
+lost(P, S, D, B, K, N) :- comparable(_), base.tests(P, S, D, B, N), cand.tests(P, S, D, K, _), K < B.
+
+.decl gained(path: Path, suite: symbol, declaration: symbol, before: number, after: number, line: number)
+gained(P, S, D, 0, A, N) :- comparable(_), cand.tests(P, S, D, A, N), !base.tests(P, S, D, _, _).
+gained(P, S, D, B, A, N) :- comparable(_), cand.tests(P, S, D, A, N), base.tests(P, S, D, B, _), B < A.
+
+// One file lost as many tests of a suite and name as one other file gained. Each count below is
+// made once for its suite and name, name or file, however many lost tests ask for it.
+.decl lost_name(suite: symbol, declaration: symbol)
+lost_name(S, D) :- lost(_, S, D, _, _, _).
+
+.decl one_file_each(suite: symbol, declaration: symbol)
+one_file_each(S, D) :-
+    lost_name(S, D),
+    1 = count : { lost(_, S, D, _, _, _) },
+    1 = count : { gained(_, S, D, _, _, _) }.
+
+.decl test_moved(path: Path, suite: symbol, declaration: symbol, to: Path)
+test_moved(P, S, D, Q) :-
+    one_file_each(S, D),
+    lost(P, S, D, B, K, _),
+    gained(Q, S, D, C, A, _),
+    B - K = A - C.
+
+.decl unplaced(path: Path, suite: symbol, declaration: symbol)
+unplaced(P, S, D) :- lost(P, S, D, _, _, _), !test_moved(P, S, D, _).
+
+.decl unexplained(path: Path, suite: symbol, declaration: symbol)
+unexplained(P, S, D) :- gained(P, S, D, _, _, _), !test_moved(_, S, D, P).
+
+.decl gained_in_file(path: Path, declaration: symbol, candidates: number)
+gained_in_file(P, D, N) :- unexplained(P, _, D), N = count : { unexplained(P, _, D) }.
+
+.decl gained_name(declaration: symbol)
+gained_name(D) :- unexplained(_, _, D).
+
+.decl gained_anywhere(declaration: symbol, candidates: number)
+gained_anywhere(D, N) :- gained_name(D), N = count : { unexplained(_, _, D) }.
+
+.decl gained_file(path: Path)
+gained_file(P) :- unexplained(P, _, _).
+
+.decl gained_by_file(path: Path, candidates: number)
+gained_by_file(P, N) :- gained_file(P), N = count : { unexplained(P, _, _) }.
+
+// What the gained tests that a lost one could be share with it, the closest first, and their
+// number. A renamed suite leaves one of the same file and name for each of its tests.
+.decl possible(path: Path, suite: symbol, declaration: symbol, shared: symbol, candidates: number)
+possible(P, S, D, "file and name", N) :-
+    unplaced(P, S, D),
+    gained_in_file(P, D, N).
+possible(P, S, D, "name", N) :-
+    unplaced(P, S, D),
+    !gained_in_file(P, D, _),
+    gained_anywhere(D, N).
+possible(P, S, D, "file", N) :-
+    unplaced(P, S, D),
+    !gained_name(D),
+    gained_by_file(P, N).
+
+// The one that a lost test could be, or what several have in common, which keeps one row for each
+// lost test.
+.decl possible_after(path: Path, suite: symbol, declaration: symbol, after: symbol, after_suite: symbol, after_path: Path, after_line: number, after_count: number, candidates: number)
+possible_after(P, S, D, D, U, P, L, A, 1) :-
+    possible(P, S, D, "file and name", 1),
+    unexplained(P, U, D),
+    gained(P, U, D, _, A, L).
+possible_after(P, S, D, D, U, Q, L, A, 1) :-
+    possible(P, S, D, "name", 1),
+    unexplained(Q, U, D),
+    gained(Q, U, D, _, A, L).
+possible_after(P, S, D, E, U, P, L, A, 1) :-
+    possible(P, S, D, "file", 1),
+    unexplained(P, U, E),
+    gained(P, U, E, _, A, L).
+possible_after(P, S, D, D, "", P, 0, 0, N) :- possible(P, S, D, "file and name", N), N > 1.
+possible_after(P, S, D, D, "", "", 0, 0, N) :- possible(P, S, D, "name", N), N > 1.
+possible_after(P, S, D, "", "", P, 0, 0, N) :- possible(P, S, D, "file", N), N > 1.
+
+.decl test_changes(outcome: symbol, change: symbol, before: symbol, before_suite: symbol, before_path: Path, before_line: number, before_count: number, kept_count: number, after: symbol, after_suite: symbol, after_path: Path, after_line: number, after_count: number, candidates: number)
+test_changes("unavailable", Why, V, "", P, N, 0, 0, W, "", Q, K, 0, 0) :-
+    unavailable_evidence(Why, V, P, N, W, Q, K).
+test_changes("complete", "", V, "", "", 0, B, 0, W, "", "", 0, A, 0) :-
+    comparable(_),
+    base.property("revision", V),
+    cand.property("revision", W),
+    B = count : { base.test(_, _, _, _, _, _) },
+    A = count : { cand.test(_, _, _, _, _, _) }.
+test_changes("review", "test-moved", D, S, P, N, B, K, D, S, Q, L, A, 1) :-
+    test_moved(P, S, D, Q),
+    lost(P, S, D, B, K, N),
+    gained(Q, S, D, _, A, L).
+test_changes("ambiguous", "test-unclear", D, S, P, N, B, K, E, U, Q, L, A, C) :-
+    possible_after(P, S, D, E, U, Q, L, A, C),
+    lost(P, S, D, B, K, N).
+test_changes("loss", "test-removed", D, S, P, N, B, 0, "", "", "", 0, 0, 0) :-
+    unplaced(P, S, D),
+    !possible(P, S, D, _, _),
+    lost(P, S, D, B, 0, N).
+test_changes("loss", "test-reduced", D, S, P, N, B, K, "", "", "", 0, 0, 0) :-
+    unplaced(P, S, D),
+    !possible(P, S, D, _, _),
+    lost(P, S, D, B, K, N),
+    K > 0.
+
+// More tests are gone than new ones could be, so that some are lost whichever they are. A name
+// counts wherever it is new, a file only for names that are new nowhere.
+.decl tests_gone(path: Path, suite: symbol, declaration: symbol, tests: number)
+tests_gone(P, S, D, B - K) :- unplaced(P, S, D), lost(P, S, D, B, K, _).
+
+.decl tests_new(path: Path, suite: symbol, declaration: symbol, tests: number)
+tests_new(P, S, D, A - B) :- unexplained(P, S, D), gained(P, S, D, B, A, _).
+
+test_changes("loss", "test-shortfall", D, "", "", 0, G, 0, "", "", "", 0, A, C) :-
+    gained_anywhere(D, C),
+    G = sum N : { tests_gone(_, _, D, N) },
+    A = sum N : { tests_new(_, _, D, N) },
+    G > A.
+test_changes("loss", "test-shortfall", "", "", P, 0, G, 0, "", "", "", 0, A, C) :-
+    gained_by_file(P, C),
+    G = sum N : { possible(P, S, D, "file", _), tests_gone(P, S, D, N) },
+    A = sum N : { tests_new(P, _, _, N) },
+    G > A.

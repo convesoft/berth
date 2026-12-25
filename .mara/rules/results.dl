@@ -1,0 +1,188 @@
+.once
+// Results of the tests in source, linked by `verifies` markers or not, for one candidate. A case
+// proves a test only when exactly one declaration fits it.
+
+.include "mara.dl"
+
+// Inputs a request supplies. `mara results read` prints `test_case` rows, whose line is 0 when the
+// runner reports none.
+.decl candidate(candidate: symbol)
+.decl test_case(run: symbol, candidate: symbol, case: symbol, attempt: number, result: symbol, path: Path, line: number, suite: symbol, test: symbol)
+
+// The candidate, when the request supplies exactly one.
+.decl ambiguous_candidate(candidate: symbol)
+ambiguous_candidate(C) :- candidate(C), candidate(D), C != D.
+
+.decl the_candidate(candidate: symbol)
+the_candidate(C) :- candidate(C), !ambiguous_candidate(C).
+
+// Each place where the test of a case without a line could be declared: those of its rows, and
+// the file that a module names, such as `#[path = "shared.rs"] mod shared;`, for the modules below
+// it.
+.decl place(candidate: symbol, case: symbol, path: Path, suite: symbol, test: symbol)
+place(N, C, P, S, T) :- test_case(_, N, C, _, _, P, 0, S, T).
+place(N, C, F, "", T) :- place(N, C, P, M, T), test_module(P, _, M, F).
+place(N, C, F, substr(S, strlen(M) + 2, strlen(S)), T) :-
+    place(N, C, P, S, T),
+    test_module(P, _, M, F),
+    substr(S, 0, strlen(M) + 2) = cat(M, "::").
+// pgTAP's `runtests()` runs functions of the database, which any file can declare.
+place(N, C, P, "", T) :-
+    test_case(_, N, C, _, _, "", 0, "runtests()", T),
+    test_declaration(P, _, _, "", T, _).
+
+// Each declaration that a case of a candidate could be. Several tests can start on one line.
+// Without a line, a case has the modules and the name of its test, or is in a module with the name
+// of a test whose cases a macro generates. With one, it is in the lines of its test and has its
+// name, unless the test's title is computed.
+.decl fits(candidate: symbol, case: symbol, path: Path, line: number, suite: symbol, test: symbol)
+fits(N, C, P, L, S, T) :- place(N, C, P, S, T), test_declaration(P, L, _, S, T, _).
+fits(N, C, P, L, S, T) :-
+    place(N, C, P, M, _),
+    generating_test(P, L, S, T, F),
+    substr(cat(M, "::"), 0, strlen(F)) = F.
+fits(N, C, P, L, S, T) :-
+    test_case(_, N, C, _, _, P, K, _, T),
+    K > 0,
+    test_declaration(P, L, E, S, T, _),
+    L <= K,
+    K <= E.
+fits(N, C, P, L, S, T) :-
+    test_case(_, N, C, _, _, P, K, _, _),
+    K > 0,
+    test_declaration(P, L, E, S, T, "derived"),
+    L <= K,
+    K <= E.
+
+// The start of the modules of its cases: its own modules and its name, each with `::` after it.
+.decl generating_test(path: Path, line: number, suite: symbol, test: symbol, modules: symbol)
+generating_test(P, L, "", T, cat(T, "::")) :- test_declaration(P, L, _, "", T, "derived").
+generating_test(P, L, S, T, cat(S, cat("::", cat(T, "::")))) :-
+    test_declaration(P, L, _, S, T, "derived"),
+    S != "".
+
+.decl fits_several(case: symbol)
+fits_several(C) :- the_candidate(N), fits(N, C, P, _, _, _), fits(N, C, Q, _, _, _), P != Q.
+fits_several(C) :- the_candidate(N), fits(N, C, P, L, _, _), fits(N, C, P, K, _, _), L != K.
+fits_several(C) :- the_candidate(N), fits(N, C, P, L, S, _), fits(N, C, P, L, Z, _), S != Z.
+fits_several(C) :- the_candidate(N), fits(N, C, P, L, S, T), fits(N, C, P, L, S, U), T != U.
+// Nothing tells tests of one line, suite and name apart.
+fits_several(C) :- the_candidate(N), fits(N, C, P, L, S, T), test_occurrence(P, L, _, S, T, _, 2).
+
+.decl fits_none(case: symbol)
+fits_none(C) :- the_candidate(N), test_case(_, N, C, _, _, _, _, _, _), !fits(N, C, _, _, _, _).
+
+// The state of a case over all its attempts. A result that is not known counts as an error.
+.decl attempt(case: symbol, result: symbol)
+attempt(C, X) :- the_candidate(N), test_case(_, N, C, _, X, _, _, _, _).
+
+.decl not_passed(case: symbol)
+not_passed(C) :- attempt(C, X), X != "pass".
+
+.decl not_skipped(case: symbol)
+not_skipped(C) :- attempt(C, X), X != "skipped".
+
+.decl case_state(case: symbol, state: symbol)
+case_state(C, "pass") :- attempt(C, "pass"), !not_passed(C).
+case_state(C, "flaky") :- attempt(C, "pass"), not_passed(C).
+case_state(C, "fail") :- attempt(C, "fail"), !attempt(C, "pass").
+case_state(C, "error") :- not_skipped(C), !attempt(C, "pass"), !attempt(C, "fail").
+case_state(C, "skipped") :- attempt(C, "skipped"), !not_skipped(C).
+
+// The results of each test in source.
+.decl has_case(path: Path, line: number, suite: symbol, test: symbol)
+has_case(P, L, S, T) :- the_candidate(N), fits(N, _, P, L, S, T).
+
+.decl has_stale_case(path: Path, line: number, suite: symbol, test: symbol)
+has_stale_case(P, L, S, T) :- the_candidate(N), fits(K, _, P, L, S, T), K != N, !has_case(P, L, S, T).
+
+.decl result(path: Path, line: number, suite: symbol, test: symbol, case: symbol, state: symbol)
+result(P, L, S, T, C, X) :-
+    the_candidate(N),
+    fits(N, C, P, L, S, T),
+    !fits_several(C),
+    case_state(C, X).
+result(P, L, S, T, C, "ambiguous") :- the_candidate(N), fits(N, C, P, L, S, T), fits_several(C).
+result(P, L, S, T, "", "stale") :- has_stale_case(P, L, S, T).
+result(P, L, S, T, "", "not_run") :-
+    test_declaration(P, L, _, S, T, _),
+    the_candidate(_),
+    source_complete("test_case"),
+    !has_case(P, L, S, T),
+    !has_stale_case(P, L, S, T).
+result(P, L, S, T, "", "unavailable") :-
+    test_declaration(P, L, _, S, T, _),
+    the_candidate(_),
+    !source_complete("test_case"),
+    !has_case(P, L, S, T),
+    !has_stale_case(P, L, S, T).
+result(P, L, S, T, "", "unavailable") :- test_declaration(P, L, _, S, T, _), !the_candidate(_).
+
+// The tests that contracts name, and the marked places that are no test.
+.decl linked(subject: Mid, id: Id, path: Path, line: number, declaration: symbol)
+linked(M, I, P, L, D) :-
+    code_link("verifies", M, P, L, _, D),
+    item(M, _, I, S, _, _),
+    S != "retired".
+
+.decl linked_test(subject: Mid, id: Id, path: Path, line: number, suite: symbol, declaration: symbol)
+linked_test(M, I, P, L, S, D) :- linked(M, I, P, L, D), test_declaration(P, L, _, S, D, _).
+
+.decl test_results(subject: Mid, id: Id, path: Path, line: number, declaration: symbol, case: symbol, state: symbol)
+test_results(M, I, P, L, D, C, X) :- linked_test(M, I, P, L, S, D), result(P, L, S, D, C, X).
+test_results(M, I, P, L, D, "", "not_a_test") :-
+    linked(M, I, P, L, D),
+    !linked_test(M, I, P, L, _, D).
+
+// View: test-execution. The results of every test, linked or not. A row without a path names in
+// `missing` what the request lacks, so that the other rows may not show every test or result.
+.decl missing(source: symbol)
+missing("candidate") :- !the_candidate(_).
+missing("test_case") :- !source_complete("test_case").
+missing("code") :- !source_complete("code").
+missing("documents") :- unread_document(_, _).
+
+.decl test_execution(path: Path, line: number, suite: symbol, declaration: symbol, occurrences: number, contracts: number, case: symbol, state: symbol, missing: symbol)
+test_execution(P, L, S, D, N, K, C, X, "") :-
+    result(P, L, S, D, C, X),
+    N = max O : { test_occurrence(P, L, _, S, D, _, O) },
+    K = count : { linked_test(_, _, P, L, S, D) }.
+test_execution("", 0, "", "", 0, 0, "", "unavailable", W) :- missing(W).
+
+.decl known_file(case: symbol)
+known_file(C) :- the_candidate(N), test_case(_, N, C, _, _, P, _, _, _), P != "".
+
+.decl unmatched_cases(case: symbol, state: symbol)
+unmatched_cases(C, "no_declaration") :- fits_none(C), known_file(C).
+unmatched_cases(C, "unknown_file") :- fits_none(C), !known_file(C).
+unmatched_cases(C, "ambiguous") :- fits_several(C).
+
+// The gate `tests-passed`: a contract passes only when it has linked tests, all of them passed,
+// and nothing could hide another link or result. A case that did not pass and fits no declaration
+// could be a linked test of its name.
+.decl contract(contract: Mid)
+contract(M) :- item(M, "requirement", _, S, _, _), S != "retired".
+contract(M) :- item(M, "decision", _, S, _, _), S != "retired".
+
+.decl has_linked_test(contract: Mid)
+has_linked_test(M) :- linked(M, _, _, _, _).
+
+.decl no_linked_test(contract: Mid)
+no_linked_test(M) :- contract(M), !has_linked_test(M), source_complete("code").
+
+.decl linked_test_not_passed(contract: Mid, path: Path, line: number, declaration: symbol, case: symbol, state: symbol)
+linked_test_not_passed(M, P, L, D, C, X) :-
+    test_results(M, _, P, L, D, C, X),
+    X != "pass",
+    X != "unavailable".
+
+.decl results_unavailable(contract: Mid, missing: symbol)
+results_unavailable(M, "code") :- contract(M), !source_complete("code").
+results_unavailable(M, "test_case") :- contract(M), !source_complete("test_case").
+results_unavailable(M, "candidate") :- contract(M), !the_candidate(_).
+
+.decl unplaced_name(test: symbol)
+unplaced_name(T) :- the_candidate(N), fits_none(C), not_passed(C), test_case(_, N, C, _, _, _, _, _, T).
+
+.decl unplaced_failure(contract: Mid, path: Path, line: number, declaration: symbol)
+unplaced_failure(M, P, L, D) :- linked_test(M, _, P, L, _, D), unplaced_name(D).

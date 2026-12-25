@@ -6,8 +6,9 @@ when the interface changes. Read [RELEASE.md](RELEASE.md) for packaging and publ
 ## Issues and contracts
 
 - Search prior work with `zban list --all --search <term>`. Claim or create an issue for
-  nontrivial changes. Record the outcome and checks before marking it done. Commit the
-  issue with the change.
+  nontrivial changes. Before marking it done, record the proof command, its verdict and the
+  approaches you ruled out. File deferred work with `--discovered-from`. Commit the issue
+  with the change.
 - Before editing, run `mara query view file-grounding --input path=<path>` with a path
   relative to the checkout root. If empty, try the parent directory and `mara search <term>`.
   Read the matching contracts with `mara get <ID>`.
@@ -15,6 +16,11 @@ when the interface changes. Read [RELEASE.md](RELEASE.md) for packaging and publ
   to a goal or another accepted basis. Mark the implementation with `@mara implements`,
   tests with `@mara verifies`, and structural checks with `@mara enforces`, followed by the
   item ID. Accept a draft once its checks pass.
+- Write a new or changed goal, requirement or decision before its production code. Never
+  strip `@mara` comments. To waive a check, record an accepted risk with
+  `Kind: verification-gap` and an accepted decision that accepts it.
+- Ground a known contract with `mara query view grounding --id <ID>`. Use the Mara and zban
+  MCP tools if loaded, otherwise the CLI.
 
 ## Design
 
@@ -56,11 +62,31 @@ when the interface changes. Read [RELEASE.md](RELEASE.md) for packaging and publ
   `cargo clippy --all-targets -- -D warnings` and `cargo test`. For packaging changes also run
   `cargo build --release --locked`, `node npm/pack.mjs` and `node npm/smoke.mjs` on Linux.
   Report results, skipped checks and any material assumptions.
-- Commit scoped changes with conventional subjects on a feature branch. For PR delivery,
-  push the feature branch and open or update a PR against `convesoft/berth`'s `main`.
+- Commit scoped changes with conventional subjects on a feature branch. By default, push the
+  feature branch and open or update a PR against `convesoft/berth`'s `main`, without asking.
   Respect requests to keep work local. Never push directly to `main` or rewrite shared
-  history. Merge by squash through GitHub after both Linux checks pass and the user
-  authorizes the merge. Write the PR title and body as the eventual commit message.
+  history. Write the PR title and body as the eventual commit message.
+- Review: every pushed head gets an independent review. Exempt: changes to `.zban/` only.
+  Sensitive paths, where any change gets `thermo-nuclear-review`: `.github/workflows/`,
+  `npm/`, `src/hook/`, `src/install/`, `src/slots.rs` and `src/launch.rs`.
+- When the review clears the change, enable squash auto-merge without asking. GitHub merges
+  once both Linux checks pass. Disable auto-merge before you push an edit, and when a check
+  fails or the branch conflicts. Follow each PR through merge.
 - Publishing needs separate authorization. Use the Release workflow on `main` with the
   protected `release` environment and npm trusted publishing. Dry-run first. Release
   candidates use `next` and stable versions use `latest`. Never publish from a PR.
+
+## Delegation
+
+Defaults for the children that this project's threads start, under the names
+`orchestrator_capabilities` lists. A model or reasoning level named in the request overrides
+them. Keep three different models in the reviewer, second opinion and fallback rows, and
+different vendors in the first two.
+
+| Child | Provider and model | Reasoning level |
+| --- | --- | --- |
+| Worker | Claude `claude-opus-5-6` | `medium` |
+| Reviewer | Codex `gpt-6.3-astra` | `high` |
+| Explorer (read-only) | Claude `claude-sonnet-5-6` | `low` |
+| Second opinion or judge | Antigravity `gemini-4-neon` | `high` |
+| Fallback | Claude `claude-fable-5-2` | `medium` |

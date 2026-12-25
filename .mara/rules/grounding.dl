@@ -232,7 +232,7 @@ file_subject(S) :-
     enforceable_type(T),
     St != "retired".
 
-// View: file-grounding (one repo-relative path per call: `--input path=src/foo.rs`, `--input path=src`, or `--input path=src/`).
+// View: file-grounding (one file or directory per path row).
 // Starts from the matched code path (or directory prefix) and returns deduplicated governing fences (each row keyed by the fence item's MID).
 .decl file_grounding(item: Mid, role: symbol, id: Id, type: Type, status: Status, title: symbol, detail: symbol)
 file_grounding(F, "attached", I, T, St, Title, Detail) :-
@@ -305,3 +305,42 @@ code_enforcement_links(M, I, Rel, P, L, Decl) :-
     code_link(Rel, M, P, L, _, Decl),
     item(M, T, I, _, _, _),
     enforceable_type(T).
+
+// Project checks to contract/file pairs. enforcement-links retains the declarations.
+.decl affected_tests(subject: Mid, id: Id, path: Path)
+affected_tests(M, I, P) :-
+    file_subject(M),
+    code_enforcement_links(M, I, "verifies", P, _, _).
+
+.decl affected_enforcement(subject: Mid, id: Id, path: Path)
+affected_enforcement(M, I, P) :-
+    file_subject(M),
+    code_enforcement_links(M, I, "enforces", P, _, _).
+
+.decl affected_risks(subject: Mid, id: Id, risk: Id, status: Status, detail: symbol)
+affected_risks(M, I, K, St, Detail) :-
+    file_subject(M),
+    item(M, _, I, _, _, _),
+    grounding_fence(M, _, "risk", K, _, St, _, Detail).
+
+// A complete scan gives the union of the three enforcement violations.
+.decl verification_gaps(subject: Mid, id: Id, required: symbol, state: symbol)
+verification_gaps(M, I, Req, "missing") :-
+    file_subject(M),
+    item(M, _, I, _, _, _),
+    required_enforcement(M, Req),
+    (unenforced_requirement(M); unenforced_decision(M); missing_structural_enforcement(M)).
+// A visible test can mask an unavailable structural check in enforcement_state.
+verification_gaps(M, I, Req, "unavailable") :-
+    file_subject(M),
+    item(M, _, I, "accepted", _, _),
+    required_enforcement(M, Req),
+    !source_complete("code"),
+    (enforcement_state(M, "unavailable");
+     Req = "structural", enforcement_state(M, "behavioral"), !accepted_risk_exception(M)).
+
+.decl change_impact(subject: Mid, id: Id, path: Path, line: number, declaration: symbol)
+change_impact(M, I, P, L, Decl) :-
+    file_subject(M),
+    code_enforcement_links(M, I, "implements", P, L, Decl),
+    !path_match(P, _).
