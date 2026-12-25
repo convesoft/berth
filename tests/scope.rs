@@ -540,7 +540,7 @@ memory_high = "1G"
     #[test]
     fn refused_scope_runs_the_command_once() {
         require_user_bus();
-        let s = Sandbox::new("refused");
+        let s = Sandbox::new("refusedscope");
         let repo = s.dir("epsilon", true);
         // A space is not allowed in a unit name.
         fs::write(
