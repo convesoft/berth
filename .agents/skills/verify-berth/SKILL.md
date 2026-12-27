@@ -7,7 +7,7 @@ description: Drive the Berth CLI in a disposable terminal and verify setup, repo
 
 ## Launch
 
-Run `cargo build --locked` in the checkout. Use a writable, disk-backed
+Run `dev build` in the checkout. Use a writable, disk-backed
 `TMPDIR`. If needed, run `mkdir -p -m 700 "$HOME/.tmp" && export TMPDIR="$HOME/.tmp"`
 on disk. In a fresh Bash subshell, prepare a home for manual probes.
 

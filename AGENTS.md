@@ -5,17 +5,19 @@ when the interface changes. Read [RELEASE.md](RELEASE.md) for packaging and publ
 
 ## Commands
 
-Run these from the checkout root. [t3.json](t3.json) registers them. Add or change one with
-`/set-up-project-commands`. Durations are on a 32-thread machine after one source file changed.
+[dev.toml](dev.toml) declares these commands and [`dev`](https://github.com/convesoft/dev) runs
+them. Add or change one with `/set-up-project-commands`. On a machine without `dev`, run a task's
+`run` commands from `dev.toml` in the checkout root. Durations are on a 32-thread machine after
+one source file changed.
 
-Build with `cargo build --locked`.
-
-| Name | Tools and environment | Duration | Tests run | Report format and path if any |
+| Command | Tools and environment | Duration | Tests run | Report format and path if any |
 | --- | --- | --- | --- | --- |
-| `test` | cargo-nextest, a systemd user manager, sccache, Codex and T3 Code's agent slice. Filter out what you lack, as below. | 9 s, or 5 s without the sccache tests | 201 | JUnit in `target/nextest/default/junit.xml` |
-| `check` | rustfmt and Clippy: formatting and lints. | Under 1 s | None | None |
-| `check:assumptions` | `mara` with the cached Rust grammar, and `zban`. | Under 1 s | None | None |
-| `verify:npm` | Node 24 or later and npm on Linux x64 or arm64: release build, packages and an offline install. | 14 s | A smoke test | None |
+| `dev build` | cargo: the debug build. | Under 1 s | None | None |
+| `dev test` | cargo-nextest, a systemd user manager, sccache, Codex and T3 Code's agent slice. Filter out what you lack, as below. | 6 s | 201 | JUnit in `target/nextest/default/junit.xml` |
+| `dev check` | rustfmt and Clippy: formatting and lints. | 1 s | None | None |
+| `dev check --variant assumptions` | `mara` with the cached Rust grammar, and `zban`. | Under 1 s | None | None |
+| `dev verify npm` | Node 24 or later and npm on Linux x64 or arm64: release build, packages and an offline install. | 4 s | A smoke test | None |
+| `dev checks` | All of the above for `dev check`, its `assumptions` variant and `dev test`. It runs all three even if one fails. | 7 s | 201 | As for `dev test` |
 
 - A test whose prerequisite is missing fails and names it. Such tests live in modules called
   `needs_sccache`, `needs_codex`, `needs_user_bus`, `needs_t3code_slice` and `needs_non_root`.
@@ -25,17 +27,20 @@ Build with `cargo build --locked`.
   you left out when you report results.
 
 ```sh
-cargo nextest run --locked --no-fail-fast -E 'not test(/needs_(sccache|codex)/)'
+dev test -- -E 'not test(/needs_(sccache|codex)/)'
 cargo test --locked -- --skip needs_sccache --skip needs_codex
 ```
 
+- To run one file of `tests/`, name it without its path or extension, as in
+  `dev test -- --test slots`. A path matches no test.
 - Without a systemd user manager, leave out `needs_user_bus`, `needs_t3code_slice` and
   `needs_sccache`, which all use it.
 - CI installs a pinned sccache and leaves out only `needs_codex`.
-- CI runs `check:assumptions` in the x64 job. To update its tools, change `MARA_VERSION` and
-  `ZBAN_VERSION` in [ci.yml](.github/workflows/ci.yml). After a Mara update, run
-  `mara code update rust` with that version.
-- To gate contracts on the report, run `test` on a clean commit and then these commands.
+- CI calls the scripts and Cargo directly, without `dev`. It runs `scripts/check-assumptions.sh`
+  in the x64 job. To update its tools, change `MARA_VERSION` and `ZBAN_VERSION` in
+  [ci.yml](.github/workflows/ci.yml). After a Mara update, run `mara code update rust` with that
+  version.
+- To gate contracts on the report, run `dev test` on a clean commit and then these commands.
   Repeat `--id` for more contracts.
 
 ```sh
@@ -101,13 +106,13 @@ mara query gate tests-passed --id REQ-QUEUE-ORDER --input test_case=@target/case
 
 - Use [.agents/skills/verify-berth/SKILL.md](.agents/skills/verify-berth/SKILL.md) for CLI and hook checks.
 - For changed paths, `mara query view affected-tests --input path=<path>` lists the files that
-  test their contracts. Also run `verify:npm` for `npm/`, `Cargo.toml` and `Cargo.lock`.
+  test their contracts. Also run `dev verify npm` for `npm/`, `Cargo.toml` and `Cargo.lock`.
 - For changes to the queue in `src/slots.rs` or to file writes in `src/install/`, show that a
   test fails without the changed guard. A passing suite alone does not prove either.
-- Run `check:assumptions`. Use `mara query view enforcement-map` to review coverage. On a
-  new machine, first cache the pinned Rust grammar with `mara code add rust`.
-- Keep unit tests beside the code and process-level tests in `tests/`. Run `check`
-  and `test`. Report results, skipped checks and any material assumptions.
+- Run `dev check --variant assumptions`. Use `mara query view enforcement-map` to review
+  coverage. On a new machine, first cache the pinned Rust grammar with `mara code add rust`.
+- Keep unit tests beside the code and process-level tests in `tests/`. Run `dev checks`.
+  Report results, skipped checks and any material assumptions.
 - Commit scoped changes with conventional subjects on a feature branch. By default, push the
   feature branch and open or update a PR against `convesoft/berth`'s `main`, without asking.
   Respect requests to keep work local. Never push directly to `main` or rewrite shared
