@@ -33,7 +33,7 @@ jobs:
       - name: Check Mara contracts and zban issues
         if: matrix.os == 'ubuntu-22.04'
         env:
-          MARA_VERSION: 0.4.1-rc.3
+          MARA_VERSION: 0.4.1-rc.4
           ZBAN_VERSION: 1.0.0
         run: |
           tools="$RUNNER_TEMP/assumptions"
