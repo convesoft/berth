@@ -1,7 +1,7 @@
 format = 1
 
 [doctor]
-programs = ["cargo", "cargo-fmt", "cargo-clippy", "cargo-nextest", "sccache", "codex", "node", "npm", "mara", "zban", "berth"]
+programs = ["cargo", "cargo-fmt", "cargo-clippy", "cargo-nextest", "git", "sccache", "codex", "node", "npm", "mara", "zban"]
 
 [task.build]
 run = "cargo build --locked"
