@@ -1,0 +1,24 @@
+format = 1
+
+[doctor]
+programs = ["cargo", "cargo-fmt", "cargo-clippy", "cargo-nextest", "git", "sccache", "codex", "node", "npm", "mara", "zban"]
+
+[task.build]
+run = "cargo build --locked"
+
+[task.test]
+run = "cargo nextest run --locked --no-fail-fast"
+
+[task.check]
+run = "scripts/check.sh"
+
+[task.check.variant.assumptions]
+run = "scripts/check-assumptions.sh"
+weight = "light"
+
+[task.verify.variant.npm]
+run = "scripts/verify-npm.sh"
+
+# Everything that must pass before a change is done, the fast ones first.
+[task.checks]
+needs = ["check", { task = "check", variant = "assumptions" }, "test"]
